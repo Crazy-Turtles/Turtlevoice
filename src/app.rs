@@ -1,3 +1,4 @@
+mod presets;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,13 +10,21 @@ use crate::config::Filters;
 use crate::state::ConfigStore;
 
 pub struct AppState {
+    pub editors: Vec<crate::plugin::Interface>,
+    pub split_plan: Option<crate::audio::split::Plan>,
+    pub splitting: bool,
     pub audio: Arc<AudioEngine>,
     pub side: usize,
+    pub quality: bool,
+    pub picker: bool,
+    pub stack_scroll: gpui::ScrollHandle,
     pub selected_device: Option<String>,
     pub recording: bool,
     pub elapsed_seconds: u32,
     pub error_message: Option<String>,
     pub save_path: Option<String>,
+    pub notice: Option<String>,
+    pub picking_file: bool,
     pub initialized: bool,
     pub busy: bool,
     dirty: bool,
@@ -97,14 +106,25 @@ impl AppState {
         })
         .detach();
 
+        Self::from_audio(audio)
+    }
+    fn from_audio(audio: Arc<AudioEngine>) -> Self {
         Self {
             audio,
             side: 0,
+            quality: false,
+            picker: false,
+            stack_scroll: gpui::ScrollHandle::new(),
+            editors: vec![],
+            split_plan: None,
+            splitting: false,
             selected_device: None,
             recording: false,
             elapsed_seconds: 0,
             error_message: None,
             save_path: None,
+            notice: None,
+            picking_file: false,
             initialized: false,
             busy: false,
             dirty: false,
@@ -113,6 +133,7 @@ impl AppState {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        self.editors.retain_mut(|e| e.poll());
         if self.dirty && self.drag.is_none() {
             self.persist();
         }
@@ -224,14 +245,93 @@ impl AppState {
         }
         self.dirty = false;
     }
+    pub fn choose_wav(&mut self, cx: &mut Context<Self>) {
+        if self.recording || self.busy || self.picking_file {
+            return;
+        }
+        self.drag = None;
+        self.error_message = None;
+        self.notice = None;
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose merged WAV".into()),
+        });
+        self.busy = true;
+        self.splitting = true;
+        cx.spawn(async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    let path = paths[0].clone();
+                    cx.background_executor()
+                        .spawn(async move { crate::audio::split::Plan::open(path).map(Some) })
+                        .await
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                _ => Ok(None),
+            };
+            let _ = this.update(cx, |state, cx| {
+                state.busy = false;
+                state.splitting = false;
+                match result {
+                    Ok(Some(plan)) => {
+                        state.split_plan = Some(plan);
+                        state.save_path = None;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        state.error_message = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn export_wav(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.recording {
+            return;
+        }
+        let Some(plan) = self.split_plan.clone() else {
+            return;
+        };
+        self.error_message = None;
+        self.busy = true;
+        self.splitting = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { plan.export() })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.busy = false;
+                state.splitting = false;
+                match result {
+                    Ok(dir) => {
+                        state.split_plan = None;
+                        state.save_path = Some(dir.display().to_string());
+                        cx.reveal_path(&dir);
+                    }
+                    Err(e) => state.error_message = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub fn transport(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !self.initialized {
+        if self.busy || self.picking_file || !self.initialized {
             return;
         }
         let stopping = self.recording;
         self.busy = true;
         self.error_message = None;
         self.save_path = None;
+        self.notice = None;
         let audio = self.audio.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -309,7 +409,7 @@ pub fn run() {
                     let weak = view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
                         weak.update(cx, |state, cx| {
-                            if state.busy {
+                            if state.busy || state.picking_file {
                                 return false;
                             }
                             if state.recording {
@@ -331,3 +431,87 @@ pub fn run() {
             cx.activate(true);
         });
 }
+
+impl AppState {
+    pub fn toggle_plugin(&mut self, plugin: crate::plugin::Effect, cx: &mut Context<Self>) {
+        let index = self
+            .editors
+            .iter()
+            .position(|e| e.effect == plugin)
+            .unwrap_or_else(|| {
+                self.editors.push(crate::plugin::Interface::new(plugin));
+                self.editors.len() - 1
+            });
+        self.error_message = self.editors[index].toggle().err();
+        cx.notify();
+    }
+    pub fn choose_plugin(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(name) = self.selected_device.clone() else {
+            return;
+        };
+        let side = self.side;
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Load trusted x64 VST2 DLL".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let Some(path) = paths.first() else {
+                return;
+            };
+            let _ = this.update(cx, |state, cx| {
+                if state.selected_device.as_ref() != Some(&name) || state.side != side || state.busy
+                {
+                    return;
+                }
+                let Some(stage) = state
+                    .get_filters(&name)
+                    .stages()
+                    .into_iter()
+                    .find(|s| s.id == id && s.kind == crate::rack::Kind::Vst)
+                else {
+                    return;
+                };
+                let rate = state.audio.config.read().session.sample_rate;
+                match crate::plugin::Effect::load(path, rate as f32) {
+                    Ok(effect) => {
+                        state.error_message = None;
+                        let restored = stage
+                            .vst_settings
+                            .as_ref()
+                            .is_some_and(|settings| effect.restore(settings));
+                        state.edit_effects(cx, |list| {
+                            if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+                                s.plugin_name = path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned();
+                                if !restored {
+                                    s.vst_settings = None;
+                                }
+                                s.plugin = Some(effect.clone());
+                            }
+                        });
+                        if stage.auto_open {
+                            state.toggle_plugin(effect, cx);
+                        }
+                    }
+                    Err(e) => state.error_message = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+pub mod interaction;

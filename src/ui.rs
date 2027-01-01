@@ -1,3 +1,4 @@
+use crate::rack::{Kind, Stage};
 use crate::{app::AppState, audio::DeviceInfo, config::Filters};
 use gpui::{
     div, prelude::*, px, rgb, ClickEvent, Context, FontWeight, Hsla, MouseButton, MouseDownEvent,
@@ -12,7 +13,8 @@ pub struct Drag {
     min: f32,
     max: f32,
     step: f32,
-    set: fn(&mut Filters, f32),
+    stage: u64,
+    param: usize,
 }
 // shadcn-inspired dark palette
 const BG_BASE: u32 = 0x101217;
@@ -54,21 +56,57 @@ impl Render for AppState {
             .flex()
             .flex_col()
             .child(self.render_header(cx))
-            .child(
+            .when(self.quality && self.split_plan.is_none(), |root| {
+                root.child(self.quality_panel(cx))
+            })
+            .child(if let Some(plan) = self.split_plan.as_ref() {
+                self.split_view(plan, cx).into_any_element()
+            } else {
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .overflow_hidden()
                     .child(self.render_device_list(cx))
-                    .child(self.render_filter_panel(cx)),
-            )
-            .child(self.render_footer())
+                    .child(self.render_filter_panel(f32::from(_window.viewport_size().width), cx))
+                    .into_any_element()
+            })
+            .child(self.render_footer(cx))
     }
 }
 
 impl AppState {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.split_plan.is_some() {
+            return div()
+                .flex_none()
+                .h(px(64.))
+                .px_5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(c(BG_CARD))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Split WAV"),
+                )
+                .child(
+                    div()
+                        .id("cancel-split")
+                        .cursor_pointer()
+                        .text_color(c(TEXT_SECONDARY))
+                        .child("Back to recorder")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.busy {
+                                this.split_plan = None;
+                                this.error_message = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+        }
         let recording = self.recording;
         let elapsed = self.format_elapsed();
 
@@ -99,7 +137,9 @@ impl AppState {
                         div()
                             .text_sm()
                             .text_color(if recording { c(SUCCESS) } else { c(TEXT_MUTED) })
-                            .child(if self.busy {
+                            .child(if self.splitting {
+                                "Opening...".to_string()
+                            } else if self.busy {
                                 if recording {
                                     "Saving...".to_string()
                                 } else {
@@ -112,6 +152,26 @@ impl AppState {
                             } else {
                                 "○ Stopped".to_string()
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("split-wav")
+                            .when(self.recording || self.busy || !self.initialized, |s| {
+                                s.opacity(0.45)
+                            })
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded_md()
+                            .bg(c(BG_ELEVATED))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(BORDER)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.choose_wav(cx);
+                            }))
+                            .child("Split WAV"),
                     )
                     .child(
                         div()
@@ -293,6 +353,8 @@ impl AppState {
             .on_click(cx.listener({
                 let name = dev.name.clone();
                 move |this, _: &ClickEvent, _, cx| {
+                    this.picker = false;
+                    this.stack_scroll.set_offset(gpui::point(px(0.), px(0.)));
                     this.side = side;
                     this.drag = None;
                     this.selected_device = Some(name.clone());
@@ -356,9 +418,17 @@ impl AppState {
                     .when(!split, |row| row.child(self.device_switch(dev, cx)))
                     .when(split, |row| {
                         row.child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(format!(
-                            "{:+.1} dB",
-                            dev.state.as_ref().unwrap().side(side).gain_db
-                        )))
+                                "{:+.1} dB",
+                                dev.state
+                                    .as_ref()
+                                    .unwrap()
+                                    .side(side)
+                                    .stages()
+                                    .iter()
+                                    .filter(|s| s.enabled && s.kind == crate::rack::Kind::Gain)
+                                    .map(|s| s.values[0])
+                                    .sum::<f32>()
+                            )))
                     }),
             )
             .child(self.render_level_meter(peak_db, rms_db))
@@ -419,7 +489,7 @@ impl AppState {
         ((db + 60.0) / 60.0).clamp(0.0, 1.0)
     }
 
-    fn render_footer(&self) -> impl IntoElement {
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled_count = self
             .audio
             .devices
@@ -442,6 +512,47 @@ impl AppState {
             .bg(c(BG_CARD))
             .text_xs()
             .text_color(c(TEXT_MUTED))
+            .when(self.split_plan.is_none(), |row| {
+                row.child(
+                    div()
+                        .id("quality")
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .bg(c(ACCENT))
+                        .text_color(c(TEXT_PRIMARY))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .child(if self.quality {
+                            "Done"
+                        } else {
+                            "Recording settings"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.quality = !this.quality;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.split_plan.is_none(), |row| {
+                row.child(
+                    div()
+                        .id("recording-folder")
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .text_color(c(TEXT_PRIMARY))
+                        .bg(c(BG_ELEVATED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(BORDER)))
+                        .when(self.recording || self.busy || self.picking_file, |s| {
+                            s.opacity(0.5)
+                        })
+                        .child("Recording folder...")
+                        .on_click(cx.listener(|this, _, _, cx| this.recording_folder(cx))),
+                )
+            })
             .child(format!(
                 "{} device{} enabled",
                 enabled_count,
@@ -458,19 +569,23 @@ impl AppState {
                     }))
                     .child(if let Some(err) = &self.error_message {
                         format!("Error: {err}")
+                    } else if let Some(notice) = &self.notice {
+                        notice.clone()
                     } else if let Some(path) = &self.save_path {
                         format!("Saved: {path}")
                     } else {
                         let cfg = self.audio.config.read();
                         format!(
-                            "WAV   /   {} Hz   /   {} bit   /   {}",
+                            "{}   /   {} Hz   /   {}   /   {}   /   {}",
+                            cfg.session.format.label(),
                             cfg.session.sample_rate,
-                            cfg.session.bit_depth,
+                            cfg.session.quality_label(),
                             if cfg.session.single_file {
                                 "Multitrack"
                             } else {
                                 "Separate files"
-                            }
+                            },
+                            cfg.session.output_dir.display()
                         )
                     }),
             )
@@ -481,7 +596,7 @@ impl AppState {
         format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
     }
 
-    fn get_filters(&self, device: &str) -> Filters {
+    pub fn get_filters(&self, device: &str) -> Filters {
         self.audio
             .devices
             .read()
@@ -512,16 +627,21 @@ impl AppState {
             let mut f = self.get_filters(&name);
             let t = ((x - d.left) / d.width.max(1.)).clamp(0., 1.);
             let v = ((d.min + t * (d.max - d.min)) / d.step).round() * d.step;
-            (d.set)(&mut f, v.clamp(d.min, d.max));
+            f.edit_stack(|list| {
+                if let Some(stage) = list.iter_mut().find(|n| n.id == d.stage) {
+                    stage.set(d.param, v)
+                }
+            });
             self.update_filters(&name, f, cx);
         }
     }
-    fn render_filter_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_filter_panel(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("processing")
             .min_w_0()
+            .min_h_0()
             .flex_1()
-            .overflow_y_scroll()
+            .overflow_hidden()
             .p_5()
             .flex()
             .flex_col()
@@ -615,97 +735,6 @@ impl AppState {
                     .child($title)
             }};
         }
-        macro_rules! slider {
-            ($label:expr,$key:ident,$min:expr,$max:expr,$step:expr,$unit:expr) => {{
-                let (min, max, step) = ($min as f32, $max as f32, $step as f32);
-                let pct = ((f.$key - min) / (max - min)).clamp(0., 1.);
-                let bounds = Rc::new(Cell::new((0f32, 0f32)));
-                let b = bounds.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .h(px(31.))
-                    .text_sm()
-                    .child(div().w(px(94.)).text_color(c(0xc6cedd)).child($label))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .h(px(26.))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                    let (left, width) = bounds.get();
-                                    this.drag = Some(Drag {
-                                        left,
-                                        width,
-                                        min,
-                                        max,
-                                        step,
-                                        set: |f, v| f.$key = v,
-                                    });
-                                    this.adjust(e.position.x.into(), cx);
-                                }),
-                            )
-                            .child(
-                                gpui::canvas(
-                                    move |bounds, _, _| {
-                                        b.set((bounds.origin.x.into(), bounds.size.width.into()))
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .size_full(),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(11.))
-                                    .w_full()
-                                    .h(px(4.))
-                                    .rounded_full()
-                                    .bg(c(BORDER))
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .rounded_full()
-                                            .w(gpui::relative(pct))
-                                            .bg(c(ACCENT)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(6.))
-                                    .left(gpui::relative(pct))
-                                    .ml(px(-7.))
-                                    .rounded_full()
-                                    .size(px(14.))
-                                    .bg(c(0xdbeafe)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(82.))
-                            .text_right()
-                            .text_color(c(0xaacfff))
-                            .child(format!(
-                                "{:.*} {}",
-                                if step >= 1. {
-                                    0
-                                } else if step < 0.1 {
-                                    2
-                                } else {
-                                    1
-                                },
-                                f.$key,
-                                $unit
-                            )),
-                    )
-            }};
-        }
         let card = || {
             div()
                 .flex_none()
@@ -728,76 +757,933 @@ impl AppState {
                 .mb_1()
                 .font_weight(FontWeight::SEMIBOLD)
         };
-        panel
+        let stages = f.stages();
+        let columns = if width >= 1090. {
+            3
+        } else if width >= 855. {
+            2
+        } else {
+            1
+        };
+        let title = if split {
+            format!(
+                "{} mono   /   {}",
+                if self.side == 0 { "Left" } else { "Right" },
+                name
+            )
+        } else {
+            name.clone()
+        };
+        let input = card().child(
+            line()
+                .child(toggle!("Mute", mute))
+                .child(toggle!("Solo", solo))
+                .when(stereo, |row| {
+                    row.when(locked, |r| r.opacity(0.6))
+                        .when(split, |r| r.child(mode("Merge to stereo", false, false)))
+                        .when(!split, |r| {
+                            r.child(mode("Stereo", false, false))
+                                .child(mode("Split L / R", false, true))
+                                .child(mode("Mix to mono", true, false))
+                        })
+                }),
+        );
+        let bar = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("Filter order  /  {}", stages.len())),
+            )
+            .child(
+                div()
+                    .when(cfg!(test), |el| probe(el, "add".to_string()))
+                    .id("add-effect")
+                    .rounded_md()
+                    .bg(c(ACCENT))
+                    .px_3()
+                    .py_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker = !this.picker;
+                        if this.picker {
+                            this.stack_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        }
+                        cx.notify();
+                    }))
+                    .child(if self.picker {
+                        "Close menu"
+                    } else {
+                        "+ Add filter"
+                    }),
+            );
+        let preset_button = |save: bool| {
+            let label = if save { "Save preset" } else { "Load preset" };
+            div()
+                .id(label)
+                .flex_none()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .bg(c(BG_ELEVATED))
+                .border_1()
+                .border_color(c(BORDER))
+                .hover(|s| s.bg(c(BORDER)))
+                .when(self.busy || self.picking_file, |s| s.opacity(0.5))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if save {
+                        this.save_preset(cx);
+                    } else {
+                        this.load_preset(cx);
+                    }
+                }))
+        };
+        let panel = panel
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(preset_button(true))
+                    .child(preset_button(false)),
+            )
+            .child(input)
+            .child(bar);
+        let mut rack = div()
+            .id("filter-stack")
+            .track_scroll(&self.stack_scroll)
+            .overflow_y_scroll()
+            .min_h_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_3();
+        if self.picker {
+            rack = rack.child(self.effect_menu(cx));
+        }
+        if stages.is_empty() {
+            rack = rack.child(
+                div()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child("No filters. Add a filter to start processing this input."),
+            );
+        }
+        for (row, group) in stages.chunks(columns).enumerate() {
+            let mut strip = div().flex_none().flex().gap_3().items_start();
+            for (col, stage) in group.iter().enumerate() {
+                strip = strip.child(self.effect_card(stage, row * columns + col, stages.len(), cx));
+            }
+            for _ in group.len()..columns {
+                strip = strip.child(div().flex_1());
+            }
+            rack = rack.child(strip);
+        }
+        panel.child(rack)
+    }
+}
+impl AppState {
+    fn split_view(
+        &self,
+        plan: &crate::audio::split::Plan,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut channel = 1;
+        let mut rows = div()
+            .id("mic-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2();
+        let names: Vec<_> = self
+            .audio
+            .config
+            .read()
+            .devices
+            .iter()
+            .map(|d| d.name.clone())
+            .collect();
+        for (i, mic) in plan.mics.iter().enumerate() {
+            let label = if mic.channels == 1 {
+                format!("Ch {channel}   /   Mono")
+            } else {
+                format!("Ch {channel}-{}   /   Stereo", channel + 1)
+            };
+            channel += mic.channels;
+            let can_pair =
+                mic.channels == 2 || plan.mics.get(i + 1).is_some_and(|m| m.channels == 1);
+            let choices = names.clone();
+            let row = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .bg(c(BG_CARD))
+                .rounded_lg()
+                .child(div().w(px(145.)).text_color(c(0xaacfff)).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(plan.output_name(i)),
+                )
+                .when(!plan.embedded && !choices.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .id(("mic-name", i))
+                            .cursor_pointer()
+                            .text_sm()
+                            .rounded_md()
+                            .bg(c(BORDER))
+                            .px_3()
+                            .py_2()
+                            .child("Cycle name")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
+                                if let Some(m) =
+                                    this.split_plan.as_mut().and_then(|p| p.mics.get_mut(i))
+                                {
+                                    let next = choices
+                                        .iter()
+                                        .position(|n| n == &m.name)
+                                        .map_or(0, |v| v + 1);
+                                    m.name = choices.get(next).cloned().unwrap_or_default();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .when(!plan.embedded && can_pair, |row| {
+                    row.child(
+                        div()
+                            .id(("mic-pair", i))
+                            .cursor_pointer()
+                            .rounded_md()
+                            .bg(c(BORDER))
+                            .px_3()
+                            .py_2()
+                            .child(if mic.channels == 2 {
+                                "Split to mono"
+                            } else {
+                                "Pair with next"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
+                                if let Some(plan) = this.split_plan.as_mut() {
+                                    plan.toggle_pair(i);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                });
+            rows = rows.child(row);
+        }
+        let help = if plan.embedded {
+            "Microphone names and channel groups recovered from the recording."
+        } else if names.is_empty() {
+            "No microphone names were stored. Pair adjacent channels for stereo or keep them as mono."
+        } else {
+            "No microphone names were stored. Pair adjacent channels for stereo, then cycle through saved microphone names."
+        };
+        let filename = plan
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let details = format!(
+            "{} channels   /   {} Hz   /   {} bit PCM",
+            plan.spec.channels, plan.spec.sample_rate, plan.spec.bits_per_sample
+        );
+        let export_label = if self.busy {
+            "Exporting...".to_string()
+        } else {
+            format!(
+                "Export {} WAV{}",
+                plan.mics.len(),
+                if plan.mics.len() == 1 { "" } else { "s" }
+            )
+        };
+        let action = div()
+            .id("export-wav")
+            .flex_none()
+            .cursor_pointer()
+            .rounded_md()
+            .bg(c(ACCENT))
+            .px_4()
+            .py_2()
+            .when(self.busy, |s| s.opacity(0.6))
+            .hover(|s| s.opacity(0.9))
+            .child(export_label)
+            .on_click(cx.listener(|this, _, _, cx| this.export_wav(cx)));
+        let footer =
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_4()
+                .child(div().flex_1().text_color(c(TEXT_SECONDARY)).child(
+                    "Files go into a new folder beside the WAV. The original stays unchanged.",
+                ))
+                .child(action);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
             .child(
                 div()
                     .flex_none()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if split{format!("{} mono   /   {}",if self.side==0{"Left"}else{"Right"},name)}else{name.clone()}),
+                    .truncate()
+                    .child(filename),
             )
             .child(
-                card()
-                    .child(
-                        line()
-                            .child("Input")
-                            .child(toggle!("Mute", mute))
-                            .child(toggle!("Solo", solo)),
+                div()
+                    .flex_none()
+                    .text_color(c(TEXT_SECONDARY))
+                    .child(details),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(c(if plan.embedded {
+                        TEXT_SECONDARY
+                    } else {
+                        WARNING
+                    }))
+                    .child(help),
+            )
+            .child(rows)
+            .child(footer)
+    }
+}
+impl AppState {
+    pub fn edit_effects(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Vec<Stage>)) {
+        if let Some(name) = self.selected_device.clone() {
+            let mut f = self.get_filters(&name);
+            f.edit_stack(edit);
+            self.update_filters(&name, f, cx);
+        }
+    }
+    fn effect_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .p_3()
+            .bg(c(BG_CARD))
+            .rounded_lg()
+            .children(Kind::ALL.into_iter().map(|kind| {
+                div()
+                    .when(cfg!(test), |el| probe(el, kind.name().to_string()))
+                    .id(kind.name())
+                    .rounded_md()
+                    .bg(c(BG_ELEVATED))
+                    .px_3()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(BORDER)))
+                    .child(kind.name())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.picker = false;
+                        this.stack_scroll.scroll_to_bottom();
+                        this.edit_effects(cx, |list| {
+                            let id = list.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                            list.push(Stage::new(id, kind));
+                        });
+                    }))
+            }))
+    }
+    fn effect_card(
+        &self,
+        stage: &Stage,
+        index: usize,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = stage.id;
+        let vst = stage.plugin.clone();
+        let action = |key: &'static str, label: String, active: bool| {
+            let attached = vst.clone();
+            let enabled = stage.enabled;
+            let auto = stage.auto_open;
+            div()
+                .when(cfg!(test), |el| probe(el, format!("{id}-{key}")))
+                .id(SharedString::from(format!("fx-{id}-{key}")))
+                .text_xs()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .bg(c(if active { 0x244578 } else { BG_ELEVATED }))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(if key == "remove" { 0x803842 } else { 0x394658 })))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut duplicate = None;
+                    if let Some(effect) = attached.as_ref() {
+                        if key == "copy" {
+                            match effect.duplicate() {
+                                Ok(copy) => duplicate = Some(copy),
+                                Err(e) => {
+                                    this.error_message = Some(e);
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                        if key == "bypass" && auto {
+                            let opened = this
+                                .editors
+                                .iter()
+                                .any(|e| &e.effect == effect && e.visible());
+                            if opened == enabled {
+                                this.toggle_plugin(effect.clone(), cx);
+                            }
+                        }
+                    }
+                    let names: Vec<_> = this
+                        .audio
+                        .devices
+                        .read()
+                        .iter()
+                        .filter(|d| Some(&d.name) != this.selected_device.as_ref())
+                        .map(|d| d.name.clone())
+                        .collect();
+                    this.edit_effects(cx, |list| {
+                        let Some(i) = list.iter().position(|s| s.id == id) else {
+                            return;
+                        };
+                        let size = list.len();
+                        let n = &mut list[i];
+                        match key {
+                            "bypass" => n.enabled = !n.enabled,
+                            "auto" => n.auto_open = !n.auto_open,
+                            "earlier" if i > 0 => list.swap(i, i - 1),
+                            "later" if i + 1 < size => list.swap(i, i + 1),
+                            "remove" => {
+                                list.remove(i);
+                            }
+                            "copy" => {
+                                let mut next = list[i].clone();
+                                next.plugin = duplicate.clone();
+                                next.id = list.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                                list.insert(i + 1, next);
+                            }
+                            "reset" => *n = Stage::new(id, n.kind),
+                            "detector" => n.peak = !n.peak,
+                            "method" => n.speex = !n.speex,
+                            "preset" => {
+                                let gate = !n.gate_preset;
+                                let enabled = n.enabled;
+                                *n = Stage::new(id, Kind::Expander);
+                                n.gate_preset = gate;
+                                n.enabled = enabled;
+                                if gate {
+                                    n.values[0] = 10.;
+                                    n.values[3] = 125.;
+                                }
+                            }
+                            "key" => {
+                                let next = n
+                                    .sidechain
+                                    .as_ref()
+                                    .and_then(|key| names.iter().position(|s| s == key))
+                                    .map_or(0, |j| j + 1);
+                                n.sidechain = names.get(next).cloned();
+                            }
+                            _ => {}
+                        }
+                    });
+                }))
+        };
+        let top = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(c(0x96baff))
+                    .child(format!("{:02}", index + 1)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(stage.kind.name()),
+            )
+            .child(action(
+                "bypass",
+                if stage.enabled { "On" } else { "Off" }.into(),
+                stage.enabled,
+            ));
+        let tools = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .mt_2()
+            .when(index > 0, |r| {
+                r.child(action("earlier", "Earlier".into(), false))
+            })
+            .when(index + 1 < count, |r| {
+                r.child(action("later", "Later".into(), false))
+            })
+            .child(action("copy", "Copy".into(), false))
+            .child(action("reset", "Reset".into(), false))
+            .child(action("remove", "Remove".into(), false));
+        let mut card = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(c(if stage.enabled { BORDER } else { 0x252933 }))
+            .bg(c(BG_CARD))
+            .child(top);
+        if stage.kind == Kind::Vst {
+            let plugin = stage.plugin.clone();
+            let opened = plugin
+                .as_ref()
+                .is_some_and(|p| self.editors.iter().any(|e| e.effect == *p && e.visible()));
+            card = card
+                .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(
+                    if stage.plugin_name.is_empty() {
+                        "Choose a trusted 64-bit effect DLL.".to_string()
+                    } else {
+                        stage.plugin_name.clone()
+                    },
+                ))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("dll-{id}")))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .bg(c(BORDER))
+                        .px_2()
+                        .py_1()
+                        .child(if plugin.is_some() {
+                            "Change plug-in"
+                        } else {
+                            "Load VST 2 DLL"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_plugin(id, cx))),
+                )
+                .child(action(
+                    "auto",
+                    format!(
+                        "Open when active: {}",
+                        if stage.auto_open { "Yes" } else { "No" }
+                    ),
+                    stage.auto_open,
+                ))
+                .when_some(plugin, |card, plugin| {
+                    card.child(
+                        div()
+                            .id(SharedString::from(format!("editor-{id}")))
+                            .cursor_pointer()
+                            .text_color(c(0xaacfff))
+                            .text_sm()
+                            .child(if opened {
+                                "Close interface"
+                            } else {
+                                "Open interface"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_plugin(plugin.clone(), cx)
+                            })),
                     )
-                    .when(stereo,|card|card.child(line().when(locked,|s|s.opacity(0.65))
-                        .when(split,|row|row.child(mode("Merge to stereo",false,false)))
-                        .when(!split,|row|row.child(mode("Stereo",false,false)).child(mode("Split L / R",false,true)).child(mode("Mix to mono",true,false))))
-                        .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(
-                        if locked {"Stop recording to change channel mode."}
-                        else if split {"Select Left or Right to edit its filters. Merging restores the stereo settings."}
-                        else if f.mono {"Combines left and right into the same signal."}
-                        else {"Keeps left and right together in one WAV."})))
-                    .child(slider!("Gain", gain_db, -24, 24, 0.5, "dB")),
-            )
-            .child(
-                card()
-                    .child(line().child(toggle!("Equalizer", eq_enabled)))
-                    .child(slider!("120 Hz", eq_low_gain_db, -12, 12, 0.5, "dB"))
-                    .child(slider!("400 Hz", eq_low_mid_gain_db, -12, 12, 0.5, "dB"))
-                    .child(slider!("1.5 kHz", eq_mid_gain_db, -12, 12, 0.5, "dB"))
-                    .child(slider!("4 kHz", eq_high_mid_gain_db, -12, 12, 0.5, "dB"))
-                    .child(slider!("10 kHz", eq_high_gain_db, -12, 12, 0.5, "dB")),
-            )
-            .child(
-                card()
-                    .child(
-                        line()
-                            .child(toggle!("High-pass", highpass_enabled))
-                            .child(toggle!("Low-pass", lowpass_enabled)),
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c(TEXT_MUTED))
+                        .child("Reload the DLL each session. Mono effects sum stereo inputs."),
+                );
+        }
+        if stage.kind == Kind::Suppress {
+            card = card.child(action(
+                "method",
+                if stage.speex {
+                    "Method: Speex"
+                } else {
+                    "Method: RNNoise"
+                }
+                .into(),
+                false,
+            ));
+        }
+        if stage.kind == Kind::Expander {
+            card = card.child(action(
+                "preset",
+                if stage.gate_preset {
+                    "Preset: Gate"
+                } else {
+                    "Preset: Expander"
+                }
+                .into(),
+                false,
+            ));
+        }
+        if matches!(stage.kind, Kind::Expander | Kind::Upward) {
+            card = card.child(action(
+                "detector",
+                if stage.peak {
+                    "Detection: Peak"
+                } else {
+                    "Detection: RMS"
+                }
+                .into(),
+                false,
+            ));
+        }
+        if stage.kind == Kind::Compressor {
+            let devices = self.audio.devices.read();
+            let has_other = devices
+                .iter()
+                .any(|d| Some(&d.name) != self.selected_device.as_ref());
+            let key = stage.sidechain.as_ref();
+            let inactive = key.is_some_and(|name| {
+                !devices
+                    .iter()
+                    .any(|d| d.name == *name && d.state.as_ref().is_some_and(|s| s.enabled))
+            });
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(c(TEXT_MUTED))
+                    .child("Sidechain / ducking source"),
+            );
+            if has_other || key.is_some() {
+                card = card.child(action(
+                    "key",
+                    format!("{}  /  Next", key.map(String::as_str).unwrap_or("None")),
+                    key.is_some(),
+                ));
+                if inactive {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(c(WARNING))
+                            .child("Enable the source input to use ducking."),
+                    );
+                }
+            } else {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(c(TEXT_SECONDARY))
+                        .child("Connect another input to use ducking."),
+                );
+            }
+        }
+        if stage.kind == Kind::Invert {
+            card = card.child(
+                div()
+                    .text_color(c(TEXT_SECONDARY))
+                    .text_xs()
+                    .child("Reverses the sign of every sample."),
+            );
+        }
+        for (i, p) in stage.kind.params().iter().enumerate() {
+            if stage.kind == Kind::Suppress && i != usize::from(stage.speex) {
+                continue;
+            }
+            let value = stage.values[i];
+            let pct = ((value - p.min) / (p.max - p.min)).clamp(0., 1.);
+            let bounds = Rc::new(Cell::new((0f32, 0f32)));
+            let b = bounds.clone();
+            let step = |sign: i32| {
+                div()
+                    .when(cfg!(test), |el| probe(el, format!("step-{id}-{i}-{sign}")))
+                    .id(SharedString::from(format!("step-{id}-{i}-{sign}")))
+                    .px_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(BORDER)))
+                    .child(if sign < 0 { "-" } else { "+" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_effects(cx, |list| {
+                            if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+                                s.set(i, s.values[i] + p.step * sign as f32);
+                            }
+                        })
+                    }))
+            };
+            let text = format!(
+                "{:.*} {}",
+                if p.step >= 1. {
+                    0
+                } else if p.step < 0.1 {
+                    2
+                } else {
+                    1
+                },
+                value,
+                p.unit
+            );
+            let label = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .child(div().text_color(c(0xc6cedd)).child(p.label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(c(0xaacfff))
+                        .child(step(-1))
+                        .child(text)
+                        .child(step(1)),
+                );
+            let track = div()
+                .relative()
+                .h(px(19.))
+                .mx_2()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        let (left, width) = bounds.get();
+                        this.drag = Some(Drag {
+                            left,
+                            width,
+                            min: p.min,
+                            max: p.max,
+                            step: p.step,
+                            stage: id,
+                            param: i,
+                        });
+                        this.adjust(e.position.x.into(), cx);
+                    }),
+                )
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            #[cfg(test)]
+                            crate::app::interaction::record(
+                                format!("slide-{id}-{i}"),
+                                bounds.center(),
+                            );
+                            b.set((bounds.origin.x.into(), bounds.size.width.into()))
+                        },
+                        |_, _, _, _| {},
                     )
-                    .child(slider!("High-pass", highpass_hz, 20, 500, 1, "Hz"))
-                    .child(slider!("Low-pass", lowpass_hz, 1000, 20000, 100, "Hz")),
+                    .absolute()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .w_full()
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(c(BORDER))
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .w(gpui::relative(pct))
+                                .bg(c(if stage.enabled { ACCENT } else { TEXT_MUTED })),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(3.))
+                        .left(gpui::relative(pct))
+                        .ml(px(-6.))
+                        .rounded_full()
+                        .size(px(12.))
+                        .bg(c(0xdbeafe)),
+                );
+            card = card.child(div().flex().flex_col().child(label).child(track));
+        }
+        card.child(tools)
+    }
+}
+
+#[cfg(not(test))]
+fn probe(d: gpui::Div, _: String) -> gpui::Div {
+    d
+}
+#[cfg(test)]
+fn probe(d: gpui::Div, name: String) -> gpui::Div {
+    d.on_children_prepainted(move |bounds, _, _| {
+        if let Some(b) = bounds.first() {
+            crate::app::interaction::record(name.clone(), b.center());
+        }
+    })
+}
+impl AppState {
+    fn quality_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::config::{OutputFormat::*, SessionConfig};
+        let session = self.audio.config.read().session.clone();
+        let locked = self.busy || self.recording;
+        let button = |name: &'static str, on: bool, change: fn(&mut SessionConfig)| {
+            div()
+                .id(name)
+                .rounded_md()
+                .bg(c(if on { ACCENT } else { BG_ELEVATED }))
+                .px_3()
+                .py_1()
+                .text_sm()
+                .child(name)
+                .when(!locked, |s| s.cursor_pointer().hover(|s| s.opacity(0.85)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.busy || this.recording {
+                        return;
+                    }
+                    {
+                        let mut cfg = this.audio.config.write();
+                        change(&mut cfg.session);
+                        if matches!(cfg.session.format, Mp3 | Opus) {
+                            cfg.session.single_file = false;
+                        }
+                    }
+                    this.notice = None;
+                    this.error_message = None;
+                    if let Err(e) = this.audio.save_config() {
+                        this.error_message = Some(e);
+                    }
+                    cx.notify();
+                }))
+        };
+        let row = |label: &'static str| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(102.)).text_color(c(TEXT_SECONDARY)).child(label))
+        };
+        let lossy = matches!(session.format, Mp3 | Opus);
+        let quality = if lossy {
+            row("Bitrate")
+                .child(button("96 kbps", session.bitrate == 96, |s| s.bitrate = 96))
+                .child(button("128 kbps", session.bitrate == 128, |s| {
+                    s.bitrate = 128
+                }))
+                .child(button("192 kbps", session.bitrate == 192, |s| {
+                    s.bitrate = 192
+                }))
+                .child(button("256 kbps", session.bitrate == 256, |s| {
+                    s.bitrate = 256
+                }))
+                .child(button("320 kbps", session.bitrate == 320, |s| {
+                    s.bitrate = 320
+                }))
+        } else {
+            row("Bit depth")
+                .child(button("16 bit", session.bit_depth == 16, |s| {
+                    s.bit_depth = 16
+                }))
+                .child(button("24 bit", session.bit_depth == 24, |s| {
+                    s.bit_depth = 24
+                }))
+        };
+        let help = if locked {
+            "Stop recording to change settings."
+        } else {
+            match session.format{
+ Wav=>"Multitrack WAV keeps microphone names for Split WAV. Split L/R always writes separate files.",
+ Flac=>"Lossless compression. Use multitrack WAV for automatic microphone name recovery.",
+ Mp3=>"MP3 writes separate files per input. Encoding runs when you stop.",
+ Opus=>"Opus writes separate files at 48 kHz. Encoding runs when you stop."
+ }
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px_5()
+            .py_3()
+            .gap_2()
+            .bg(c(BG_CARD))
+            .border_b_1()
+            .border_color(c(BORDER))
+            .when(locked, |s| s.opacity(0.7))
+            .child(
+                row("Format")
+                    .child(button("WAV", matches!(session.format, Wav), |s| {
+                        s.format = Wav
+                    }))
+                    .child(button("FLAC", matches!(session.format, Flac), |s| {
+                        s.format = Flac
+                    }))
+                    .child(button("MP3", matches!(session.format, Mp3), |s| {
+                        s.format = Mp3
+                    }))
+                    .child(button("Opus", matches!(session.format, Opus), |s| {
+                        s.format = Opus;
+                        s.sample_rate = 48000;
+                    })),
+            )
+            .child(quality)
+            .child(
+                row("Sample rate")
+                    .when(!matches!(session.format, Opus), |r| {
+                        r.child(button("44.1 kHz", session.sample_rate == 44100, |s| {
+                            s.sample_rate = 44100
+                        }))
+                    })
+                    .child(button("48 kHz", session.sample_rate == 48000, |s| {
+                        s.sample_rate = 48000
+                    })),
             )
             .child(
-                card()
-                    .child(line().child(toggle!("Compressor", comp_enabled)))
-                    .child(slider!("Threshold", comp_threshold_db, -60, 0, 0.5, "dB"))
-                    .child(slider!("Ratio", comp_ratio, 1, 20, 0.1, ": 1"))
-                    .child(slider!("Attack", comp_attack_ms, 1, 100, 1, "ms"))
-                    .child(slider!("Release", comp_release_ms, 10, 1000, 5, "ms"))
-                    .child(slider!("Makeup", comp_makeup_db, 0, 24, 0.5, "dB")),
+                row("Output")
+                    .when(!lossy, |r| {
+                        r.child(button("Multitrack", session.single_file, |s| {
+                            s.single_file = true
+                        }))
+                    })
+                    .child(button("Separate files", !session.single_file, |s| {
+                        s.single_file = false
+                    }))
+                    .child(button("Per input", session.channels_per_track == 2, |s| {
+                        s.channels_per_track = 2
+                    }))
+                    .child(button("Force mono", session.channels_per_track == 1, |s| {
+                        s.channels_per_track = 1
+                    })),
             )
-            .child(
-                card()
-                    .child(line().child(toggle!("Noise gate", gate_enabled)))
-                    .child(slider!("Threshold", gate_threshold_db, -80, 0, 0.5, "dB"))
-                    .child(slider!("Attack", gate_attack_ms, 1, 100, 1, "ms"))
-                    .child(slider!("Release", gate_release_ms, 10, 500, 5, "ms")),
-            )
-            .child(
-                card()
-                    .child(line().child(toggle!("Limiter", limiter_enabled)))
-                    .child(slider!("Ceiling", limiter_ceiling_db, -12, 0, 0.5, "dB")),
-            )
-            .child(
-                card()
-                    .child(line().child(toggle!("Noise suppression", denoise_enabled)))
-                    .child(slider!("Strength", denoise_strength, 0, 1, 0.01, "")),
-            )
+            .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(help))
     }
 }

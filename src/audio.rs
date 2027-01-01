@@ -1,3 +1,4 @@
+pub mod split;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -24,6 +25,7 @@ pub struct DeviceInfo {
     pub state: Option<DeviceState>,
     pub peak_db: Arc<AtomicU32>,
     pub rms_db: Arc<AtomicU32>,
+    detector: Arc<AtomicU32>,
     pub lanes: Arc<[Meter; 2]>,
     preview: Arc<RwLock<Option<DspChain>>>,
     pub is_capturing: Arc<AtomicBool>,
@@ -74,21 +76,33 @@ impl DeviceInfo {
             m.update(data, side);
         }
     }
-    fn configure_preview(&self, state: &DeviceState, active: &[DeviceState]) {
-        let mut preview = self.preview.write();
-        if self.channels >= 2 && state.filters.split_mono {
-            configure_chain(
-                preview.get_or_insert_with(|| DspChain::new(self.sample_rate)),
-                state,
-                active,
-                self.sample_rate,
-                true,
-            );
-        } else {
-            *preview = None;
-        }
+    fn detect(&self, samples: &[f32]) {
+        self.detector.store(
+            samples
+                .iter()
+                .fold(0f32, |peak, x| peak.max(x.abs()))
+                .to_bits(),
+            Ordering::Relaxed,
+        );
     }
-
+    fn sources(devices: &[DeviceInfo]) -> Vec<(String, Arc<AtomicU32>)> {
+        devices
+            .iter()
+            .map(|d| (d.name.clone(), d.detector.clone()))
+            .collect()
+    }
+    fn configure_preview(&self, state: &DeviceState, devices: &[DeviceInfo]) {
+        let mut preview = self.preview.write();
+        let chain = preview.get_or_insert_with(|| DspChain::new(self.sample_rate));
+        chain.set_sources(Self::sources(devices));
+        configure_chain(
+            chain,
+            state,
+            std::slice::from_ref(state),
+            self.sample_rate,
+            self.channels >= 2 && state.filters.split_mono,
+        );
+    }
     pub fn peak_db(&self) -> f32 {
         f32::from_bits(self.peak_db.load(Ordering::Relaxed))
     }
@@ -221,6 +235,10 @@ impl AudioEngine {
                     });
 
                 new_devices.push(DeviceInfo {
+                    detector: existing
+                        .get(&name)
+                        .map(|d| d.detector.clone())
+                        .unwrap_or_default(),
                     lanes: existing
                         .get(&name)
                         .map(|d| d.lanes.clone())
@@ -310,19 +328,17 @@ impl AudioEngine {
             .ok_or("Device not found")?;
         let is_capturing = meter.is_capturing.clone();
         if let Some(state) = &meter.state {
-            meter.configure_preview(state, std::slice::from_ref(state));
+            meter.configure_preview(state, &self.devices.read());
         }
         let channels = config.channels() as usize;
         let mut scratch = Vec::new();
         let mut monitor = move |data: &[f32]| {
-            if channels == 1 {
-                Self::update_levels_f32(data, &meter.peak_db, &meter.rms_db);
-                return;
-            }
             scratch.clear();
             for frame in data.chunks_exact(channels) {
-                scratch.extend_from_slice(&frame[..2]);
+                scratch.push(frame[0]);
+                scratch.push(*frame.get(1).unwrap_or(&frame[0]));
             }
+            meter.detect(&scratch);
             if let Some(processor) = meter.preview.write().as_mut() {
                 processor.process_capture(&mut scratch);
             }
@@ -380,6 +396,8 @@ impl AudioEngine {
         self.device_streams.write().remove(device_name);
         if let Some(d) = self.devices.read().iter().find(|d| d.name == device_name) {
             d.is_capturing.store(false, Ordering::Relaxed);
+            d.detect(&[]);
+            *d.preview.write() = None;
             for m in d.lanes.iter() {
                 m.update(&[], 0);
             }
@@ -436,7 +454,11 @@ impl AudioEngine {
             let input_config = device.default_input_config().map_err(|e| e.to_string())?;
             let sample_rate = config.sample_rate;
             let split_mono = dev_state.filters.split_mono && input_config.channels() >= 2;
-            let channels = if config.channels_per_track == 1 && !split_mono {
+            let channels = if !split_mono
+                && (input_config.channels() == 1
+                    || dev_state.filters.mono
+                    || config.channels_per_track == 1)
+            {
                 1
             } else {
                 2
@@ -454,6 +476,7 @@ impl AudioEngine {
 
             {
                 let mut d = dsp.write();
+                d.set_sources(DeviceInfo::sources(&connected));
                 configure_chain(&mut d, dev_state, &enabled_devices, sample_rate, split_mono);
             }
 
@@ -487,6 +510,7 @@ impl AudioEngine {
                         }
                     }
                 }
+                meter.detect(&stereo);
                 dsp_clone.write().process_capture(&mut stereo);
                 if stereo.is_empty() {
                     return;
@@ -564,6 +588,14 @@ impl AudioEngine {
         session.stop_flag.store(true, Ordering::Relaxed);
         for track in &mut session.tracks {
             drop(track.stream.take());
+            if let Some(device) = self
+                .devices
+                .read()
+                .iter()
+                .find(|d| d.name == track.device_name)
+            {
+                device.detect(&[]);
+            }
             let tail = track.dsp.write().finish_capture();
             track
                 .frames_written
@@ -590,29 +622,63 @@ impl AudioEngine {
 
         std::fs::create_dir_all(&config.output_dir).map_err(|e| e.to_string())?;
 
-        match config.format {
-            OutputFormat::Wav => Self::write_wav(session, &file_name),
-            OutputFormat::Flac => {
-                log::warn!("FLAC not yet implemented, saving as WAV");
-                Self::write_wav(session, &file_name)
-            }
-            OutputFormat::Mp3 => {
-                log::warn!("MP3 not yet implemented, saving as WAV");
-                Self::write_wav(session, &file_name)
-            }
+        let mut export = Self::write_files(session, &file_name)?;
+        if export.len() == 1 {
+            Ok(export.remove(0))
+        } else {
+            Ok(config.output_dir.clone())
         }
     }
-
+    fn write_files(
+        session: &RecordingSession,
+        file_name: &str,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        let paths = Self::wav_paths(session, file_name)?;
+        if matches!(session.config.format, OutputFormat::Wav) {
+            return Ok(paths);
+        }
+        let encoder=Encoder::unpack().map_err(|e|format!("WAV retained in {}. Encoder setup failed: {e}",session.config.output_dir.display()))?;
+        let mut converted = Vec::new();
+        for path in &paths {
+            converted.push(encode(&encoder,path, &session.config).map_err(|e| {
+                format!(
+                    "WAV retained in {}. {e}",
+                    session.config.output_dir.display()
+                )
+            })?);
+        }
+        for path in paths {
+            std::fs::remove_file(path).map_err(|e| {
+                format!("Encoded successfully. Could not remove temporary WAV: {e}")
+            })?;
+        }
+        Ok(converted)
+    }
+    #[cfg(test)]
     fn write_wav(
         session: &RecordingSession,
         file_name: &str,
     ) -> Result<std::path::PathBuf, String> {
+        let mut paths = Self::wav_paths(session, file_name)?;
+        if paths.len() == 1 {
+            Ok(paths.remove(0))
+        } else {
+            Ok(session.config.output_dir.clone())
+        }
+    }
+    fn wav_paths(
+        session: &RecordingSession,
+        file_name: &str,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
         let config = &session.config;
 
         let mut paths = Vec::new();
         let mut joined = Vec::new();
         for (index, track) in session.tracks.iter().enumerate() {
-            if config.single_file && !track.split_mono {
+            if config.single_file
+                && !track.split_mono
+                && matches!(config.format, OutputFormat::Wav | OutputFormat::Flac)
+            {
                 joined.push(track);
                 continue;
             }
@@ -687,13 +753,15 @@ impl AudioEngine {
             }
 
             writer.finalize().map_err(|e| e.to_string())?;
+            split::append_layout(&path, &joined).map_err(|e| {
+                format!(
+                    "Audio saved to {} but microphone names could not be embedded: {e}",
+                    path.display()
+                )
+            })?;
             paths.push(path);
         }
-        if paths.len() == 1 {
-            Ok(paths.remove(0))
-        } else {
-            Ok(config.output_dir.clone())
-        }
+        Ok(paths)
     }
 
     fn float_to_int(sample: f32, bit_depth: u32) -> i32 {
@@ -743,8 +811,11 @@ impl AudioEngine {
                     );
                 }
             }
-        } else if let Some(d) = self.devices.read().iter().find(|d| d.name == name) {
-            d.configure_preview(&updated, std::slice::from_ref(&updated));
+        } else {
+            let inputs = self.devices.read();
+            if let Some(d) = inputs.iter().find(|d| d.name == name) {
+                d.configure_preview(&updated, &inputs);
+            }
         }
         updated
     }
@@ -905,6 +976,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore="requires FFmpeg"]
+    fn recording_formats(){
+        let dir=std::env::temp_dir().join(format!("tv-formats-{}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (i,format) in [OutputFormat::Wav,OutputFormat::Flac,OutputFormat::Mp3,OutputFormat::Opus].into_iter().enumerate(){
+            for channels in [1,2]{
+                let rate=if channels==1 && !matches!(format,OutputFormat::Opus){44100}else{48000};
+                let samples:Vec<f32>=(0..rate*channels as u32).map(|j|(j as f32*0.05).sin()*0.3).collect();
+                let session=RecordingSession{
+                    config:SessionConfig{output_dir:dir.clone(),sample_rate:rate,bit_depth:if channels==1{16}else{24},format:format.clone(),..Default::default()},
+                    start_time:Instant::now(),stop_flag:Arc::new(AtomicBool::new(true)),
+                    tracks:vec![TrackHandle{split_mono:false,device_name:"Mic".into(),channels,sample_rate:rate,
+                    buffer:Arc::new(RwLock::new(samples)),frames_written:Arc::new(AtomicU64::new(rate as u64)),stream:None,dsp:Arc::new(RwLock::new(DspChain::new(rate)))}]
+                };
+                let files=AudioEngine::write_files(&session,&format!("take-{i}-{channels}")).unwrap();
+                let check=Encoder::unpack().unwrap();let probe=std::process::Command::new(check.path()).args(["-hide_banner","-i"]).arg(&files[0]).args(["-f","null","-"]).output().unwrap();
+                let log=String::from_utf8_lossy(&probe.stderr);
+                let line=log.lines().find(|l|l.contains("Audio:")).unwrap();
+                println!("{line}");
+                assert!(probe.status.success() && line.contains(&format!("{rate} Hz")) && line.contains(if channels==1{"mono"}else{"stereo"}));
+                assert!(line.contains(["pcm_s","flac","mp3","opus"][i]));
+                if i>0{assert!(!files[0].with_extension("wav").exists());}
+                std::fs::remove_file(&files[0]).unwrap();
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
     fn split_stereo_and_switch_back_in_both_export_modes() {
         let dir = std::env::temp_dir().join(format!("tv-split-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -992,4 +1091,67 @@ fn create_wav(
 ) -> Result<hound::WavWriter<std::io::BufWriter<std::fs::File>>, String> {
     let file = std::fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
     hound::WavWriter::new(std::io::BufWriter::new(file), spec).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod ffmpeg_tests;
+
+#[cfg(test)]
+impl DeviceInfo {
+    pub fn test_input(state: DeviceState) -> Self {
+        Self {
+            name: state.name.clone(),
+            is_default: true,
+            channels: 2,
+            sample_rate: 48000,
+            state: Some(state),
+            peak_db: Arc::new(AtomicU32::new(0)),
+            rms_db: Arc::new(AtomicU32::new(0)),
+            detector: Default::default(),
+            lanes: Arc::new([Meter::new(), Meter::new()]),
+            preview: Default::default(),
+            is_capturing: Default::default(),
+        }
+    }
+}
+
+// Keep the private directory alive until every output for this take is encoded.
+struct Encoder(tempfile::TempDir);
+
+impl Encoder {
+    fn unpack() -> Result<Self,String>{
+        let dir=tempfile::Builder::new().prefix("TurtleVoice-").tempdir().map_err(|e|e.to_string())?;
+        std::fs::write(dir.path().join("ffmpeg.exe"),include_bytes!(env!("TV_EMBEDDED_ENCODER"))).map_err(|e|e.to_string())?;
+        Ok(Self(dir))
+    }
+    fn path(&self)->std::path::PathBuf{self.0.path().join("ffmpeg.exe")}
+}
+
+fn encode(encoder:&Encoder,input:&std::path::Path,cfg:&SessionConfig)->Result<std::path::PathBuf,String>{
+    use std::os::windows::process::CommandExt;
+    let (ext, codec) = match cfg.format {
+        OutputFormat::Flac => ("flac", "flac"),
+        OutputFormat::Mp3 => ("mp3", "libmp3lame"),
+        OutputFormat::Opus => ("opus", "libopus"),
+        OutputFormat::Wav => return Ok(input.to_owned()),
+    };
+    let path = input.with_extension(ext);
+    let mut cmd = std::process::Command::new(encoder.path());
+    cmd.creation_flags(0x08000000)
+        .args(["-nostdin", "-v", "error", "-n", "-i"])
+        .arg(input)
+        .args(["-map", "0:a:0", "-c:a", codec]);
+    if ext == "flac" {
+        cmd.args(["-compression_level", "8"]);
+    } else {
+        cmd.args(["-b:a", &format!("{}k", cfg.bitrate)]);
+    }
+    let result = cmd.arg(&path).output().map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr)
+            .chars()
+            .take(240)
+            .collect());
+    }
+    Ok(path)
 }

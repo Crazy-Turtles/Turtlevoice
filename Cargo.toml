@@ -5,6 +5,9 @@ edition = "2021"
 description = "GPUI-based multitrack voice recorder with realtime per-device DSP"
 
 [dependencies]
+tempfile = "3.27"
+vst = { path = "vendor/vst", features = ["disable_deprecation_warning"] }
+windows-sys = {version = "0.61", features=["Win32_UI_WindowsAndMessaging","Win32_Foundation","Win32_System_LibraryLoader"]}
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 
@@ -29,3 +32,6 @@ nnnoiseless = { version = "0.5", default-features = false }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[build-dependencies]
+cc = '1'

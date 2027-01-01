@@ -9,128 +9,84 @@ use crate::config::Filters;
 
 type BiquadF32 = DirectForm1<f32>;
 
+use crate::{
+    rack::{Kind::*, Stage},
+    speex::Suppressor,
+};
+use std::sync::{
+    atomic::{AtomicU32, Ordering},
+    Arc,
+};
+
 pub struct DspChain {
     filters: Filters,
     sample_rate: f32,
-
-    highpass: Option<[BiquadF32; 2]>,
-    lowpass: Option<[BiquadF32; 2]>,
-    eq_low: Option<[BiquadF32; 2]>,
-    eq_low_mid: Option<[BiquadF32; 2]>,
-    eq_mid: Option<[BiquadF32; 2]>,
-    eq_high_mid: Option<[BiquadF32; 2]>,
-    eq_high: Option<[BiquadF32; 2]>,
-
-    gate_env: f32,
-    comp_env: f32,
-    limiter_env: f32,
-
-    denoise_l: Option<Box<DenoiseState<'static>>>,
-    denoise_r: Option<Box<DenoiseState<'static>>>,
-
-    gain_linear: f32,
+    nodes: Vec<Node>,
     pending: Vec<f32>,
     right: Option<Box<DspChain>>,
     scratch: Vec<f32>,
+    sources: Vec<(String, Arc<AtomicU32>)>,
 }
-
 impl DspChain {
-    pub fn new(sample_rate: u32) -> Self {
+    pub fn new(rate: u32) -> Self {
         let mut chain = Self {
             filters: Filters::default(),
-            sample_rate: sample_rate as f32,
-            highpass: None,
-            lowpass: None,
-            eq_low: None,
-            eq_low_mid: None,
-            eq_mid: None,
-            eq_high_mid: None,
-            eq_high: None,
-            gate_env: 1.0,
-            comp_env: 1.0,
-            limiter_env: 1.0,
-            denoise_l: None,
-            denoise_r: None,
-            gain_linear: 1.0,
+            sample_rate: rate as f32,
+            nodes: Vec::new(),
             pending: Vec::new(),
             right: None,
             scratch: Vec::new(),
+            sources: Vec::new(),
         };
-        chain.rebuild_filters();
+        chain.update_filters(Filters::default(), rate);
         chain
     }
-
-    pub fn update_filters(&mut self, filters: Filters, sample_rate: u32) {
+    pub fn set_sources(&mut self, sources: Vec<(String, Arc<AtomicU32>)>) {
+        self.sources = sources;
+        self.bind_sources();
+    }
+    fn bind_sources(&mut self) {
+        for n in &mut self.nodes {
+            n.source = n.stage.sidechain.as_ref().and_then(|name| {
+                self.sources
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, v)| v.clone())
+            });
+        }
+        if let Some(right) = &mut self.right {
+            right.set_sources(self.sources.clone());
+        }
+    }
+    pub fn update_filters(&mut self, filters: Filters, rate: u32) {
+        let mut old = std::mem::take(&mut self.nodes);
+        self.nodes = filters
+            .stages()
+            .into_iter()
+            .map(|stage| {
+                if self.sample_rate == rate as f32 {
+                    if let Some(index) = old.iter().position(|n| {
+                        n.stage.id == stage.id
+                            && n.stage.kind == stage.kind
+                            && n.stage.speex == stage.speex
+                    }) {
+                        let mut node = old.swap_remove(index);
+                        if node.stage != stage {
+                            if matches!(stage.kind, Equalizer | FiveBand | HighPass | LowPass) {
+                                return Node::new(stage, rate);
+                            }
+                            node.stage = stage;
+                        }
+                        return node;
+                    }
+                }
+                Node::new(stage, rate)
+            })
+            .collect();
         self.filters = filters;
-        self.sample_rate = sample_rate as f32;
-        self.rebuild_filters();
-        self.gain_linear = 10f32.powf(self.filters.gain_db / 20.0);
+        self.sample_rate = rate as f32;
+        self.bind_sources();
     }
-
-    fn make_biquad(
-        filter_type: Type<f32>,
-        freq_hz: f32,
-        q: f32,
-        gain_db: f32,
-        sr: f32,
-    ) -> Option<[BiquadF32; 2]> {
-        if freq_hz <= 0.0 || freq_hz >= sr * 0.5 {
-            return None;
-        }
-        let ty = match filter_type {
-            Type::PeakingEQ(_) => Type::PeakingEQ(gain_db),
-            Type::LowShelf(_) => Type::LowShelf(gain_db),
-            Type::HighShelf(_) => Type::HighShelf(gain_db),
-            _ => filter_type,
-        };
-        let coeffs = Coefficients::<f32>::from_params(ty, sr.hz(), freq_hz.hz(), q).ok()?;
-        Some([DirectForm1::new(coeffs), DirectForm1::new(coeffs)])
-    }
-
-    fn rebuild_filters(&mut self) {
-        let sr = self.sample_rate;
-        let f = &self.filters;
-
-        self.highpass = if f.highpass_enabled && f.highpass_hz > 0.0 {
-            Self::make_biquad(Type::HighPass, f.highpass_hz, Q_BUTTERWORTH_F32, 0.0, sr)
-        } else {
-            None
-        };
-
-        self.lowpass = if f.lowpass_enabled && f.lowpass_hz > 0.0 {
-            Self::make_biquad(Type::LowPass, f.lowpass_hz, Q_BUTTERWORTH_F32, 0.0, sr)
-        } else {
-            None
-        };
-
-        if f.eq_enabled {
-            self.eq_low = Self::make_biquad(Type::LowShelf(0.0), 120.0, 0.7, f.eq_low_gain_db, sr);
-            self.eq_low_mid =
-                Self::make_biquad(Type::PeakingEQ(0.0), 400.0, 1.0, f.eq_low_mid_gain_db, sr);
-            self.eq_mid =
-                Self::make_biquad(Type::PeakingEQ(0.0), 1500.0, 1.0, f.eq_mid_gain_db, sr);
-            self.eq_high_mid =
-                Self::make_biquad(Type::PeakingEQ(0.0), 4000.0, 1.0, f.eq_high_mid_gain_db, sr);
-            self.eq_high =
-                Self::make_biquad(Type::HighShelf(0.0), 10000.0, 0.7, f.eq_high_gain_db, sr);
-        } else {
-            self.eq_low = None;
-            self.eq_low_mid = None;
-            self.eq_mid = None;
-            self.eq_high_mid = None;
-            self.eq_high = None;
-        }
-
-        if f.denoise_enabled && self.denoise_l.is_none() {
-            self.denoise_l = Some(DenoiseState::new());
-            self.denoise_r = Some(DenoiseState::new());
-        }
-        if !f.denoise_enabled {
-            self.denoise_l = None;
-            self.denoise_r = None;
-        }
-    }
-
     pub fn configure(&mut self, left: Filters, right: Option<Filters>, rate: u32) {
         if self.filters != left || self.sample_rate != rate as f32 {
             self.update_filters(left, rate);
@@ -143,9 +99,12 @@ impl DspChain {
         } else {
             self.right = None;
         }
+        self.bind_sources();
     }
     fn needs_frames(&self) -> bool {
-        self.filters.denoise_enabled && self.filters.denoise_strength > 0.
+        self.nodes
+            .iter()
+            .any(|n| n.stage.enabled && n.stage.kind == Suppress)
     }
     /// Process interleaved stereo samples in-place.
     /// Input: [L0,R0,L1,R1,...]
@@ -190,175 +149,228 @@ impl DspChain {
             self.process_lane(samples);
         }
     }
+
     fn process_lane(&mut self, samples: &mut [f32]) {
-        let f = &self.filters;
-        if f.mute {
-            samples.fill(0.0);
+        if self.filters.mute {
+            samples.fill(0.);
             return;
         }
-
-        let frames = samples.len() / 2;
-
-        for i in 0..frames {
-            let l_idx = i * 2;
-            let r_idx = i * 2 + 1;
-            let mut l = samples[l_idx];
-            let mut r = samples[r_idx];
-
-            // EQ
-            if let Some(ref mut bq) = self.eq_low {
-                l = bq[0].run(l);
-                r = bq[1].run(r);
-            }
-            if let Some(ref mut bq) = self.eq_low_mid {
-                l = bq[0].run(l);
-                r = bq[1].run(r);
-            }
-            if let Some(ref mut bq) = self.eq_mid {
-                l = bq[0].run(l);
-                r = bq[1].run(r);
-            }
-            if let Some(ref mut bq) = self.eq_high_mid {
-                l = bq[0].run(l);
-                r = bq[1].run(r);
-            }
-            if let Some(ref mut bq) = self.eq_high {
-                l = bq[0].run(l);
-                r = bq[1].run(r);
-            }
-
-            // HPF / LPF
-            if let Some(ref mut bq) = self.highpass {
-                l = bq[0].run(l);
-                r = bq[1].run(r);
-            }
-            if let Some(ref mut bq) = self.lowpass {
-                l = bq[0].run(l);
-                r = bq[1].run(r);
-            }
-
-            // Noise Gate
-            if f.gate_enabled {
-                let peak = l.abs().max(r.abs());
-                let thresh = 10f32.powf(f.gate_threshold_db / 20.0);
-                let attack_coeff = (-1.0 / (f.gate_attack_ms / 1000.0 * self.sample_rate)).exp();
-                let release_coeff = (-1.0 / (f.gate_release_ms / 1000.0 * self.sample_rate)).exp();
-                let coeff = if peak > thresh {
-                    attack_coeff
-                } else {
-                    release_coeff
-                };
-                self.gate_env =
-                    coeff * self.gate_env + (1.0 - coeff) * if peak > thresh { 1.0 } else { 0.0 };
-                l *= self.gate_env;
-                r *= self.gate_env;
-            }
-
-            // Compressor
-            if f.comp_enabled {
-                let peak = l.abs().max(r.abs());
-                let thresh = 10f32.powf(f.comp_threshold_db / 20.0);
-                {
-                    let over_db = 20.0 * (peak / thresh).max(1.).log10();
-                    let reduction_db = over_db * (1.0 - 1.0 / f.comp_ratio);
-                    let makeup = 10f32.powf(f.comp_makeup_db / 20.0);
-                    let target_gain = 10f32.powf(-reduction_db / 20.0) * makeup;
-                    let attack_coeff =
-                        (-1.0 / (f.comp_attack_ms / 1000.0 * self.sample_rate)).exp();
-                    let release_coeff =
-                        (-1.0 / (f.comp_release_ms / 1000.0 * self.sample_rate)).exp();
-                    let coeff = if target_gain < self.comp_env {
-                        attack_coeff
-                    } else {
-                        release_coeff
-                    };
-                    self.comp_env = coeff * self.comp_env + (1.0 - coeff) * target_gain;
-                    l *= self.comp_env;
-                    r *= self.comp_env;
-                }
-            }
-
-            l *= self.gain_linear;
-            r *= self.gain_linear;
-            // Limiter
-            if f.limiter_enabled {
-                let ceiling = 10f32.powf(f.limiter_ceiling_db / 20.0);
-                let peak = l.abs().max(r.abs());
-                {
-                    let target_gain = ceiling / peak.max(ceiling);
-                    let coeff = if target_gain < self.limiter_env {
-                        0.0
-                    } else {
-                        0.999
-                    };
-                    self.limiter_env = coeff * self.limiter_env + (1.0 - coeff) * target_gain;
-                    l *= self.limiter_env;
-                    r *= self.limiter_env;
-                }
-            }
-
-            // Mono
-            if f.mono {
-                let mono = (l + r) * 0.5;
-                samples[l_idx] = mono.clamp(-1.0, 1.0);
-                samples[r_idx] = mono.clamp(-1.0, 1.0);
-            } else {
-                samples[l_idx] = l.clamp(-1.0, 1.0);
-                samples[r_idx] = r.clamp(-1.0, 1.0);
+        for node in &mut self.nodes {
+            if node.stage.enabled {
+                node.process(samples, self.sample_rate);
             }
         }
-
-        // RNNoise denoise (frame-based, process after other filters)
-        if f.denoise_enabled && f.denoise_strength > 0.0 {
-            self.process_denoise(samples);
-        }
-    }
-
-    fn process_denoise(&mut self, samples: &mut [f32]) {
-        const FRAME_SIZE: usize = 480;
-        let total_frames = samples.len() / 2;
-        let mut offset = 0;
-
-        while offset + FRAME_SIZE <= total_frames {
-            // Extract left and right channel frames
-            let mut l_input = [0.0f32; FRAME_SIZE];
-            let mut r_input = [0.0f32; FRAME_SIZE];
-            let mut l_output = [0.0f32; FRAME_SIZE];
-            let mut r_output = [0.0f32; FRAME_SIZE];
-
-            for i in 0..FRAME_SIZE {
-                let idx = (offset + i) * 2;
-                l_input[i] = samples[idx] * 32768.;
-                r_input[i] = samples[idx + 1] * 32768.;
+        for frame in samples.chunks_exact_mut(2) {
+            if self.filters.mono {
+                frame.fill((frame[0] + frame[1]) * 0.5);
             }
-
-            // Process left channel
-            if let Some(ref mut state) = self.denoise_l {
-                state.process_frame(&mut l_output, &l_input);
-                let strength = self.filters.denoise_strength;
-                for i in 0..FRAME_SIZE {
-                    let idx = (offset + i) * 2;
-                    samples[idx] =
-                        l_output[i] / 32768. * strength + samples[idx] * (1.0 - strength);
-                }
+            for x in frame {
+                *x = x.clamp(-1., 1.);
             }
-
-            // Process right channel
-            if let Some(ref mut state) = self.denoise_r {
-                state.process_frame(&mut r_output, &r_input);
-                let strength = self.filters.denoise_strength;
-                for i in 0..FRAME_SIZE {
-                    let idx = (offset + i) * 2 + 1;
-                    samples[idx] =
-                        r_output[i] / 32768. * strength + samples[idx] * (1.0 - strength);
-                }
-            }
-
-            offset += FRAME_SIZE;
         }
     }
 }
 
+struct Node {
+    stage: Stage,
+    eq: Vec<[BiquadF32; 2]>,
+    env: f32,
+    open: bool,
+    hold: usize,
+    power: f32,
+    source: Option<Arc<AtomicU32>>,
+    rn: Option<[Box<DenoiseState<'static>>; 2]>,
+    speex: Option<[Suppressor; 2]>,
+}
+fn linear(db: f32) -> f32 {
+    10f32.powf(db / 20.)
+}
+impl Node {
+    fn new(stage: Stage, rate: u32) -> Self {
+        let v = stage.values;
+        let mut eq = Vec::new();
+        let mut add = |ty, hz: f32, q| {
+            if hz < rate as f32 / 2. && hz > 0. {
+                if let Ok(c) = Coefficients::<f32>::from_params(ty, (rate as f32).hz(), hz.hz(), q)
+                {
+                    eq.push([DirectForm1::new(c), DirectForm1::new(c)]);
+                }
+            }
+        };
+        match stage.kind {
+            Equalizer => {
+                add(Type::LowShelf(v[0]), 100., 0.7);
+                add(Type::PeakingEQ(v[1]), 1000., 0.7);
+                add(Type::HighShelf(v[2]), 10000., 0.7);
+            }
+            FiveBand => {
+                add(Type::LowShelf(v[0]), 120., 0.7);
+                add(Type::PeakingEQ(v[1]), 400., 1.);
+                add(Type::PeakingEQ(v[2]), 1500., 1.);
+                add(Type::PeakingEQ(v[3]), 4000., 1.);
+                add(Type::HighShelf(v[4]), 10000., 0.7);
+            }
+            HighPass => add(Type::HighPass, v[0], Q_BUTTERWORTH_F32),
+            LowPass => add(Type::LowPass, v[0], Q_BUTTERWORTH_F32),
+            _ => {}
+        }
+        let rn = (stage.kind == Suppress && !stage.speex)
+            .then(|| [DenoiseState::new(), DenoiseState::new()]);
+        let speex = (stage.kind == Suppress && stage.speex)
+            .then(|| [Suppressor::new(rate), Suppressor::new(rate)]);
+        Self {
+            env: if stage.kind == Gate { 0. } else { 1. },
+            stage,
+            eq,
+            open: false,
+            hold: 0,
+            power: 0.,
+            source: None,
+            rn,
+            speex,
+        }
+    }
+    fn process(&mut self, samples: &mut [f32], rate: f32) {
+        let v = self.stage.values;
+        let kind = self.stage.kind;
+        let coeff = |ms: f32| {
+            if ms <= 0. {
+                0.
+            } else {
+                (-1000. / (rate * ms)).exp()
+            }
+        };
+        match kind {
+            Vst => {
+                if let Some(effect) = &self.stage.plugin {
+                    effect.process(samples, rate);
+                }
+            }
+            Gain | Invert => {
+                let scale = if kind == Invert { -1. } else { linear(v[0]) };
+                for s in samples {
+                    *s *= scale;
+                }
+            }
+            Equalizer | FiveBand | LowPass | HighPass => {
+                for pair in &mut self.eq {
+                    for f in samples.chunks_exact_mut(2) {
+                        f[0] = pair[0].run(f[0]);
+                        f[1] = pair[1].run(f[1]);
+                    }
+                }
+            }
+            Suppress => {
+                for block in samples.chunks_exact_mut(960) {
+                    for c in 0..2 {
+                        if let Some(states) = &mut self.rn {
+                            let mut input = [0.; 480];
+                            let mut output = [0.; 480];
+                            for i in 0..480 {
+                                input[i] = block[i * 2 + c] * 32768.;
+                            }
+                            states[c].process_frame(&mut output, &input);
+                            for i in 0..480 {
+                                let x = &mut block[i * 2 + c];
+                                *x += (output[i] / 32768. - *x) * v[0] / 100.;
+                            }
+                        }
+                        if let Some(states) = &mut self.speex {
+                            let mut data = [0i16; 480];
+                            for i in 0..480 {
+                                data[i] = (block[i * 2 + c] * 32768.) as i16;
+                            }
+                            states[c].run(&mut data, v[1].round() as i32);
+                            for i in 0..480 {
+                                block[i * 2 + c] = data[i] as f32 / 32768.;
+                            }
+                        }
+                    }
+                }
+            }
+            Gate => {
+                let close = linear(v[0]);
+                let open = linear(v[1]);
+                let attack = 1. / (rate * v[2] / 1000.).max(1.);
+                let release = 1. / (rate * v[4] / 1000.).max(1.);
+                for f in samples.chunks_exact_mut(2) {
+                    let level = f[0].abs().max(f[1].abs());
+                    if level >= open {
+                        self.open = true;
+                    }
+                    if self.open {
+                        if level >= close {
+                            self.hold = (v[3] * rate / 1000.) as usize;
+                        } else if self.hold > 0 {
+                            self.hold -= 1;
+                        } else {
+                            self.open = false;
+                        }
+                    }
+                    self.env = if self.open {
+                        (self.env + attack).min(1.)
+                    } else {
+                        (self.env - release).max(0.)
+                    };
+                    f[0] *= self.env;
+                    f[1] *= self.env;
+                }
+            }
+            Limiter => {
+                let max = linear(v[0]);
+                let release = coeff(v[1]);
+                for f in samples.chunks_exact_mut(2) {
+                    let target = max / f[0].abs().max(f[1].abs()).max(max);
+                    self.env = target.min(1. + (self.env - 1.) * release);
+                    f[0] *= self.env;
+                    f[1] *= self.env;
+                }
+            }
+            Compressor | Expander | Upward => {
+                let attack = coeff(v[2]);
+                let release = coeff(v[3]);
+                let rms = coeff(10.);
+                let key = self
+                    .source
+                    .as_ref()
+                    .map(|a| f32::from_bits(a.load(Ordering::Relaxed)));
+                for f in samples.chunks_exact_mut(2) {
+                    let mut level = f[0].abs().max(f[1].abs());
+                    if kind == Compressor && self.stage.sidechain.is_some() {
+                        level = key.unwrap_or(0.);
+                    }
+                    if kind != Compressor && !self.stage.peak {
+                        self.power = rms * self.power + (1. - rms) * level * level;
+                        level = self.power.sqrt();
+                    }
+                    let delta = 20. * level.max(0.000001).log10() - v[1];
+                    let db = match kind {
+                        Compressor => -delta.max(0.) * (1. - 1. / v[0].max(1.)),
+                        Expander => delta.min(0.) * (v[0] - 1.),
+                        _ => {
+                            let k = v[5];
+                            let under = if k > 0. && delta.abs() < k / 2. {
+                                (delta - k / 2.).powi(2) / (2. * k)
+                            } else {
+                                (-delta).max(0.)
+                            };
+                            (under * (1. - v[0])).min(60.)
+                        }
+                    };
+                    let target = linear(v[4] + db);
+                    let a = if (kind != Compressor) == (target > self.env) {
+                        attack
+                    } else {
+                        release
+                    };
+                    self.env = target + (self.env - target) * a;
+                    f[0] *= self.env;
+                    f[1] *= self.env;
+                }
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +417,106 @@ mod tests {
         let mut samples = [0.8; 256];
         d.process_block(&mut samples);
         assert!(samples.iter().all(|v| v.abs() <= 0.502));
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+    fn run(stages: Vec<Stage>, input: f32) -> f32 {
+        let mut chain = DspChain::new(48000);
+        chain.update_filters(
+            Filters {
+                stack: Some(stages),
+                ..Default::default()
+            },
+            48000,
+        );
+        let mut data = vec![input; 960];
+        chain.process_capture(&mut data);
+        assert!(data.iter().all(|s| s.is_finite()));
+        data[0]
+    }
+    #[test]
+    fn gain_order_duplicates_and_bypass() {
+        let mut gain = Stage::new(1, Gain);
+        gain.set(0, 6.);
+        let limiter = Stage::new(2, Limiter);
+        let before = run(vec![gain.clone(), limiter.clone()], 0.4);
+        let after = run(vec![limiter, gain.clone()], 0.4);
+        assert!((before - 0.5012).abs() < 0.001 && (after - 0.798).abs() < 0.001);
+        let mut other = gain.clone();
+        other.id = 3;
+        assert!((run(vec![gain.clone(), other.clone()], 0.1) - 0.398).abs() < 0.001);
+        other.enabled = false;
+        assert!((run(vec![gain, other], 0.1) - 0.1995).abs() < 0.001);
+        assert_eq!(run(vec![], 0.2), 0.2);
+    }
+    #[test]
+    fn every_builtin_accepts_audio_and_round_trips() {
+        for kind in crate::rack::Kind::ALL {
+            if kind == Vst {
+                continue;
+            }
+            let stage = Stage::new(1, kind);
+            let settings = Filters {
+                stack: Some(vec![stage.clone()]),
+                ..Default::default()
+            };
+            let restored: Filters =
+                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(restored, settings);
+            run(vec![stage], 0.25);
+        }
+        let mut speex = Stage::new(1, Suppress);
+        speex.speex = true;
+        run(vec![speex], 0.25);
+        assert_eq!(run(vec![Stage::new(1, Invert)], 0.25), -0.25);
+    }
+    #[test]
+    fn gate_respects_hold_and_close_threshold() {
+        let mut g = Stage::new(1, Gate);
+        g.values = [-40., -20., 0., 2., 0., 0.];
+        let mut chain = DspChain::new(48000);
+        chain.update_filters(
+            Filters {
+                stack: Some(vec![g]),
+                ..Default::default()
+            },
+            48000,
+        );
+        let mut data = [0.02; 2];
+        chain.process_block(&mut data);
+        assert_eq!(data, [0.; 2]);
+        chain.process_block(&mut [0.25; 2]);
+        let mut mid = [0.02; 2];
+        chain.process_block(&mut mid);
+        assert_eq!(mid, [0.02; 2]);
+        let mut tail = [0.001; 200];
+        chain.process_block(&mut tail);
+        assert_eq!(tail[191], 0.001);
+        assert_eq!(tail[192], 0.);
+    }
+    #[test]
+    fn compressor_ducks_from_another_input() {
+        let mut chain = DspChain::new(48000);
+        let key = Arc::new(AtomicU32::new(1f32.to_bits()));
+        chain.set_sources(vec![("other".into(), key.clone())]);
+        let mut stage = Stage::new(1, Compressor);
+        stage.sidechain = Some("other".into());
+        chain.update_filters(
+            Filters {
+                stack: Some(vec![stage]),
+                ..Default::default()
+            },
+            48000,
+        );
+        let mut samples = vec![0.1; 48000];
+        chain.process_capture(&mut samples);
+        assert!(samples[47999] < 0.02);
+        key.store(0, Ordering::Relaxed);
+        samples.fill(0.1);
+        chain.process_capture(&mut samples);
+        assert!(samples[47999] > 0.099);
     }
 }

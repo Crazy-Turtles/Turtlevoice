@@ -4,6 +4,9 @@ mod app;
 mod audio;
 mod config;
 mod dsp;
+mod plugin;
+mod rack;
+mod speex;
 mod state;
 mod ui;
 

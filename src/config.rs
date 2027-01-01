@@ -17,6 +17,8 @@ pub struct DeviceState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Filters {
+    #[serde(default)]
+    pub stack: Option<Vec<crate::rack::Stage>>,
     // Gain
     pub gain_db: f32,
     pub mute: bool,
@@ -70,6 +72,7 @@ pub struct Filters {
 impl Default for Filters {
     fn default() -> Self {
         Self {
+            stack: None,
             gain_db: 0.0,
             mute: false,
             solo: false,
@@ -108,6 +111,8 @@ impl Default for Filters {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub sample_rate: u32,
+    #[serde(default = "default_bitrate")]
+    pub bitrate: u32,
     pub bit_depth: u32,          // 16 or 24
     pub channels_per_track: u32, // 1 mono or 2 stereo per device
     pub format: OutputFormat,
@@ -121,12 +126,17 @@ pub enum OutputFormat {
     Wav,
     Flac,
     Mp3,
+    Opus,
 }
 
+fn default_bitrate() -> u32 {
+    192
+}
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             sample_rate: 48000,
+            bitrate: default_bitrate(),
             bit_depth: 24,
             channels_per_track: 2,
             format: OutputFormat::Wav,
@@ -144,6 +154,8 @@ impl Default for SessionConfig {
 pub struct AppConfig {
     pub devices: Vec<DeviceState>,
     pub session: SessionConfig,
+    #[serde(default)]
+    pub preset_dir: Option<PathBuf>,
     pub ui_theme: String,
     pub ui_scale: f32,
 }
@@ -153,6 +165,7 @@ impl Default for AppConfig {
         Self {
             devices: Vec::new(),
             session: SessionConfig::default(),
+            preset_dir: None,
             ui_theme: "dark".to_string(),
             ui_scale: 1.0,
         }
@@ -167,6 +180,13 @@ impl DeviceState {
             .map(|pair| &pair[index])
             .unwrap_or(&self.filters)
             .clone();
+        if self.mono_channels.is_none() {
+            if let Some(stages) = &mut f.stack {
+                for s in stages {
+                    s.plugin = None;
+                }
+            }
+        }
         f.mono = false;
         f.split_mono = false;
         f
@@ -181,6 +201,25 @@ impl DeviceState {
             if self.filters.split_mono && self.mono_channels.is_none() {
                 self.mono_channels = Some([self.side(0), self.side(1)]);
             }
+        }
+    }
+}
+
+impl OutputFormat {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Wav => "WAV",
+            Self::Flac => "FLAC",
+            Self::Mp3 => "MP3",
+            Self::Opus => "Opus",
+        }
+    }
+}
+impl SessionConfig {
+    pub fn quality_label(&self) -> String {
+        match self.format {
+            OutputFormat::Mp3 | OutputFormat::Opus => format!("{} kbps", self.bitrate),
+            _ => format!("{} bit", self.bit_depth),
         }
     }
 }
