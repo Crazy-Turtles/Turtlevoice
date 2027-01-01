@@ -62,7 +62,7 @@ fn separate_merged_wavs() {
                 device_name: format!("Input{index}"),
                 channels,
                 sample_rate: rate,
-                stream: None,
+                live: None,
                 buffer: Arc::new(RwLock::new(samples)),
                 frames_written: Arc::new(AtomicU64::new(count as u64)),
                 dsp: Arc::new(RwLock::new(DspChain::new(rate))),
@@ -76,7 +76,7 @@ fn separate_merged_wavs() {
                 single_file: true,
                 ..SessionConfig::default()
             },
-            start_time: Instant::now(),
+
             stop_flag: Arc::new(AtomicBool::new(true)),
             tracks,
         };

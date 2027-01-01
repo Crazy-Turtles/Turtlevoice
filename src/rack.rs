@@ -15,6 +15,14 @@ pub enum Kind {
     FiveBand,
     HighPass,
     LowPass,
+    Room,
+    Echo,
+    DeEss,
+    Breath,
+    Level,
+    Hum,
+    Bell,
+    VoiceGate,
     Vst,
 }
 use Kind::*;
@@ -52,12 +60,20 @@ const fn ms(name: &'static str, max: f32, default: f32) -> Param {
 }
 const OUTPUT: Param = db("Output gain", -32., 32., 0.);
 impl Kind {
-    pub const ALL: [Kind; 13] = [
+    pub const ALL: [Kind; 21] = [
         Gain, Suppress, Gate, Compressor, Limiter, Expander, Upward, Equalizer, Invert, FiveBand,
-        HighPass, LowPass, Vst,
+        HighPass, LowPass, Room, Echo, DeEss, Breath, Level, Hum, Bell, VoiceGate, Vst,
     ];
     pub fn name(self) -> &'static str {
         match self {
+            VoiceGate => "Voice-activated gate",
+            Room => "Room reverb reduction",
+            Echo => "Speaker echo cancellation",
+            DeEss => "De-esser",
+            Breath => "Breath reduction",
+            Level => "Speech leveler",
+            Hum => "Hum notch",
+            Bell => "Parametric EQ",
             Vst => "VST 2.x plug-in",
             Gain => "Gain",
             Gate => "Noise gate",
@@ -133,6 +149,70 @@ impl Kind {
             Equalizer => &EQ,
             FiveBand => &FIVE,
             Suppress => &NOISE,
+            Room => {
+                const P: [Param; 5] = [
+                    p("Strength", "%", 0., 100., 1., 50.),
+                    ms("Decay", 2000., 400.),
+                    ms("Delay", 150., 50.),
+                    db("Floor", -24., 0., -6.),
+                    p("Mix", "%", 0., 100., 1., 100.),
+                ];
+                &P
+            }
+            Echo => {
+                const P: [Param; 2] = [
+                    ms("Reference delay", 200., 10.),
+                    p("Mix", "%", 0., 100., 1., 100.),
+                ];
+                &P
+            }
+            DeEss => {
+                const P: [Param; 3] = [
+                    p("Frequency", "Hz", 2500., 11000., 100., 5500.),
+                    db("Threshold", -60., 0., -30.),
+                    db("Reduction", -24., 0., -8.),
+                ];
+                &P
+            }
+            Breath => {
+                const P: [Param; 2] = [
+                    db("Threshold", -70., -15., -38.),
+                    db("Reduction", -30., 0., -9.),
+                ];
+                &P
+            }
+            Level => {
+                const P: [Param; 3] = [
+                    db("Target RMS", -36., -10., -20.),
+                    db("Max gain", 0., 20., 9.),
+                    db("Speech floor", -70., -25., -45.),
+                ];
+                &P
+            }
+            Hum => {
+                const P: [Param; 2] = [
+                    p("Frequency", "Hz", 45., 65., 1., 50.),
+                    p("Q", "", 2., 60., 1., 25.),
+                ];
+                &P
+            }
+            Bell => {
+                const P: [Param; 3] = [
+                    p("Frequency", "Hz", 30., 18000., 10., 1000.),
+                    db("Gain", -24., 24., 0.),
+                    p("Q", "", 0.1, 16., 0.1, 1.),
+                ];
+                &P
+            }
+            VoiceGate => {
+                const P: [Param; 4] = [
+                    p("Voice probability", "%", 1., 99., 1., 55.),
+                    ms("Hold", 2000., 250.),
+                    db("Closed gain", -80., 0., -18.),
+                    ms("Release", 1000., 100.),
+                ];
+                &P
+            }
             Vst | Invert => &[],
             HighPass => &HP,
             LowPass => &LP,

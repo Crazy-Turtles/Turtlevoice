@@ -5,8 +5,10 @@ use crate::{
 };
 use gpui::{Context, PathPromptOptions};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::fs;
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -87,7 +89,12 @@ impl Preset {
             if path.exists() && Self::read(&path).is_err() {
                 return Err("Choose another name. This file is not a TurtleVoice preset.".into());
             }
-            fs::write(&path, data).map_err(|e| e.to_string())?;
+            let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+                .map_err(|e| e.to_string())?;
+            temp.write_all(&data)
+                .and_then(|_| temp.as_file().sync_all())
+                .map_err(|e| e.to_string())?;
+            temp.persist(&path).map_err(|e| e.to_string())?;
         }
         Ok(path)
     }

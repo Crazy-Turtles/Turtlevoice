@@ -9,7 +9,11 @@ use crate::audio::AudioEngine;
 use crate::config::Filters;
 use crate::state::ConfigStore;
 
+use crate::audio::studio;
 pub struct AppState {
+    pub project: Option<studio::Project>,
+    pub playback: Option<studio::Playback>,
+    pub outputs: Vec<(String, String)>,
     pub editors: Vec<crate::plugin::Interface>,
     pub split_plan: Option<crate::audio::split::Plan>,
     pub splitting: bool,
@@ -41,8 +45,10 @@ impl AppState {
         let audio_clone = audio.clone();
         cx.spawn(async move |this, cx| {
             // Run blocking audio init on background executor
-            cx.background_executor()
+            let (outputs, errors) = cx
+                .background_executor()
                 .spawn(async move {
+                    let mut errors = Vec::new();
                     audio_clone.enumerate_devices_public();
 
                     // Auto-enable all devices on first run
@@ -74,12 +80,19 @@ impl AppState {
                     let devices = audio_clone.devices.read().clone();
                     for dev in &devices {
                         if dev.state.as_ref().map(|s| s.enabled).unwrap_or(false) {
-                            let _ = audio_clone.start_monitor(&dev.name);
+                            if let Err(e) = audio_clone.start_monitor(&dev.name) {
+                                errors.push(format!("{}: {e}", dev.name))
+                            }
                         }
                     }
+                    (audio_clone.outputs(), errors)
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
+                state.outputs = outputs;
+                if !errors.is_empty() {
+                    state.error_message = Some(errors.join(", "));
+                }
                 state.initialized = true;
                 // Auto-select first device
                 let devices = state.audio.devices.read();
@@ -111,10 +124,13 @@ impl AppState {
     fn from_audio(audio: Arc<AudioEngine>) -> Self {
         Self {
             audio,
+            project: None,
+            playback: None,
             side: 0,
             quality: false,
             picker: false,
             stack_scroll: gpui::ScrollHandle::new(),
+            outputs: vec![],
             editors: vec![],
             split_plan: None,
             splitting: false,
@@ -148,8 +164,19 @@ impl AppState {
             }
         }
         if self.recording && !self.busy {
-            if let Some(session) = self.audio.recording.read().as_ref() {
-                self.elapsed_seconds = session.start_time.elapsed().as_secs() as u32;
+            if let Some(clock) = self.audio.clock() {
+                self.elapsed_seconds = clock.elapsed().as_secs() as u32;
+                let drops = clock.drops.load(std::sync::atomic::Ordering::Relaxed);
+                let status = clock.status.lock().clone();
+                let xruns = clock.xruns.load(std::sync::atomic::Ordering::Relaxed);
+                if xruns > 0 {
+                    self.notice = Some(format!(
+                        "{xruns} audio driver discontinuities. Check the session report."
+                    ))
+                }
+                if drops > 0 || !status.is_empty() {
+                    self.error_message = Some(format!("{status}  •  {drops} capture gaps"));
+                }
             }
         }
         cx.notify();
@@ -190,11 +217,19 @@ impl AppState {
         if new_enabled {
             let audio = self.audio.clone();
             let name_owned = name.to_string();
-            cx.background_executor()
-                .spawn(async move {
-                    let _ = audio.start_monitor(&name_owned);
-                })
-                .detach();
+            cx.spawn(async move |this, cx| {
+                if let Err(e) = cx
+                    .background_executor()
+                    .spawn(async move { audio.start_monitor(&name_owned) })
+                    .await
+                {
+                    let _ = this.update(cx, |s, cx| {
+                        s.error_message = Some(e);
+                        cx.notify()
+                    });
+                }
+            })
+            .detach();
         } else {
             self.audio.stop_monitor(name);
         }
@@ -331,9 +366,12 @@ impl AppState {
         self.busy = true;
         self.error_message = None;
         self.save_path = None;
-        self.notice = None;
+        if !stopping {
+            self.notice = None;
+        }
         let audio = self.audio.clone();
         cx.spawn(async move |this, cx| {
+            let clock = if stopping { audio.clock() } else { None };
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -352,7 +390,15 @@ impl AppState {
                 state.busy = false;
                 state.recording = false;
                 match result {
-                    Ok(Some(path)) => state.save_path = Some(path.display().to_string()),
+                    Ok(Some(path)) => {
+                        let n = clock
+                            .map(|c| c.xruns.load(std::sync::atomic::Ordering::Relaxed))
+                            .unwrap_or_default();
+                        state.notice = (n > 0).then(|| {
+                            format!("Saved with {n} driver discontinuities. {}", path.display())
+                        });
+                        state.save_path = Some(path.display().to_string());
+                    }
                     Ok(None) => {
                         state.recording = true;
                         state.elapsed_seconds = 0;
@@ -373,13 +419,16 @@ impl AppState {
         self.initialized = false;
         let audio = self.audio.clone();
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
+            let outputs = cx
+                .background_executor()
                 .spawn(async move {
                     audio.enumerate_devices_public();
                     audio.resume_monitors();
+                    audio.outputs()
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
+                state.outputs = outputs;
                 state.initialized = true;
                 cx.notify();
             });
@@ -515,3 +564,118 @@ impl AppState {
 
 #[cfg(test)]
 pub mod interaction;
+
+impl AppState {
+    pub fn open_studio(&mut self, cx: &mut Context<Self>) {
+        if self.recording || self.busy || self.picking_file {
+            return;
+        }
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select audio for Studio".into()),
+        });
+        self.busy = true;
+        self.error_message = None;
+        self.notice = None;
+        self.quality = false;
+        self.save_path = None;
+        cx.spawn(async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    cx.background_executor()
+                        .spawn(async move { studio::inspect(paths).map(Some) })
+                        .await
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                _ => Ok(None),
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match result {
+                    Ok(project) => s.project = project,
+                    Err(e) => s.error_message = Some(e),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    pub fn studio_action(&mut self, action: studio::Action, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        studio::stop();
+        self.playback = None;
+        self.busy = true;
+        self.error_message = None;
+        self.notice = None;
+        project
+            .cancel
+            .store(false, std::sync::atomic::Ordering::Release);
+        let cfg = self.audio.config.read().session.clone();
+        let dir = cfg.output_dir.display().to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { project.run(action, &cfg) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match result {
+                    Ok(Some(p)) => match p.play() {
+                        Ok(()) => s.playback = Some(p),
+                        Err(e) => s.error_message = Some(e),
+                    },
+                    Ok(None) => s.notice = Some(format!("Studio exports saved in {dir}")),
+                    Err(e) => s.error_message = Some(e),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+}
+
+impl AppState {
+    pub fn recover(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.recording || self.picking_file {
+            return;
+        }
+        let pick = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose interrupted Session folder".into()),
+        });
+        self.busy = true;
+        self.error_message = None;
+        self.notice = None;
+        let audio = self.audio.clone();
+        cx.spawn(async move |this, cx| {
+            let result = match pick.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    cx.background_executor()
+                        .spawn(async move { audio.recover(&paths[0]).map(Some) })
+                        .await
+                }
+                Ok(Err(e)) => Err(e.to_string()),
+                _ => Ok(None),
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                match result {
+                    Ok(Some(p)) => s.save_path = Some(p.display().to_string()),
+                    Err(e) => s.error_message = Some(e),
+                    _ => {}
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+}

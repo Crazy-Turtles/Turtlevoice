@@ -1,6 +1,8 @@
 //! TurtleVoice stores the microphone order in a private, padded RIFF chunk.
 //! Standard WAV players skip the chunk and read ordinary interleaved PCM.
-use super::{create_wav, TrackHandle};
+#[cfg(test)]
+use super::create_wav;
+use super::TrackHandle;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,22 +18,29 @@ const MAX_BYTES: usize = 1024 * 1024;
 pub struct Mic {
     pub name: String,
     pub channels: u16,
-    frames: u32,
+    frames: u64,
 }
 
 pub(super) fn append_layout(path: &Path, tracks: &[&TrackHandle]) -> io::Result<()> {
+    let bytes = layout(tracks)?;
+    append(path, bytes)
+}
+pub(super) fn layout(tracks: &[&TrackHandle]) -> io::Result<Vec<u8>> {
     let layout: Vec<_> = tracks
         .iter()
         .map(|t| Mic {
             name: t.device_name.clone(),
             channels: t.channels,
-            frames: t.frames_written.load(Ordering::Relaxed) as u32,
+            frames: t.frames_written.load(Ordering::Relaxed),
         })
         .collect();
     let bytes = serde_json::to_vec(&layout)?;
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("Microphone list too large"));
     }
+    Ok(bytes)
+}
+fn append(path: &Path, bytes: Vec<u8>) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).open(path)?;
     let end = file.seek(SeekFrom::End(0))?;
     let size = u32::try_from(end + (end % 2) + bytes.len() as u64 + (bytes.len() % 2) as u64)
@@ -84,10 +93,21 @@ pub struct Plan {
     pub mics: Vec<Mic>,
     pub embedded: bool,
     pub spec: hound::WavSpec,
-    frames: u32,
+    frames: u64,
 }
 impl Plan {
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        if let Some(r) = super::rf64::Reader::open(&path).map_err(|e| e.to_string())? {
+            let plan = Self {
+                path,
+                mics: serde_json::from_slice(&r.layout).map_err(|e| e.to_string())?,
+                embedded: true,
+                spec: r.spec,
+                frames: r.frames,
+            };
+            plan.validate()?;
+            return Ok(plan);
+        }
         let mut file = File::open(&path).map_err(|e| e.to_string())?;
         let layout = read_layout(&mut file).map_err(|e| e.to_string())?;
         file.rewind().map_err(|e| e.to_string())?;
@@ -102,7 +122,7 @@ impl Plan {
         {
             return Err("Choose a 16, 24 or 32-bit PCM WAV with up to 256 channels.".into());
         }
-        let frames = reader.duration();
+        let frames = reader.duration() as u64;
         let embedded = layout.is_some();
         let mics = layout.unwrap_or_else(|| {
             (0..spec.channels)
@@ -181,10 +201,25 @@ impl Plan {
 
     pub fn export(&self) -> Result<PathBuf, String> {
         self.validate()?;
-        let mut reader = hound::WavReader::open(&self.path).map_err(|e| e.to_string())?;
-        if reader.spec() != self.spec || reader.duration() != self.frames {
-            return Err("Recording changed. Select the file again.".into());
-        }
+        let mut samples: Box<dyn Iterator<Item = Result<i32, String>>> = if let Some(mut r) =
+            super::rf64::Reader::open(&self.path).map_err(|e| e.to_string())?
+        {
+            if r.spec != self.spec || r.frames != self.frames {
+                return Err("RF64 changed".into());
+            }
+            Box::new(std::iter::repeat_with(move || {
+                r.sample().map_err(|e| e.to_string())
+            }))
+        } else {
+            let r = hound::WavReader::open(&self.path).map_err(|e| e.to_string())?;
+            if r.spec() != self.spec || r.duration() as u64 != self.frames {
+                return Err("WAV changed".into());
+            }
+            Box::new(
+                r.into_samples::<i32>()
+                    .map(|x| x.map_err(|e| e.to_string())),
+            )
+        };
         let stem: String = self
             .path
             .file_stem()
@@ -216,9 +251,14 @@ impl Plan {
                 channels: m.channels,
                 ..self.spec
             };
-            writers.push(create_wav(&folder.join(self.output_name(i)), spec)?);
+            writers.push(super::rf64::Output::new(
+                &folder.join(self.output_name(i)),
+                spec,
+                m.frames,
+                &serde_json::to_vec(&[m]).map_err(|e| e.to_string())?,
+            )?);
         }
-        let mut samples = reader.samples::<i32>();
+
         for frame in 0..self.frames {
             for (mic, writer) in self.mics.iter().zip(&mut writers) {
                 for _ in 0..mic.channels {
@@ -249,12 +289,9 @@ mod tests {
         dsp::DspChain,
     };
     use parking_lot::RwLock;
-    use std::{
-        sync::{
-            atomic::{AtomicBool, AtomicU64},
-            Arc,
-        },
-        time::Instant,
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64},
+        Arc,
     };
 
     fn track(name: &str, channels: u16, buf: Vec<f32>) -> TrackHandle {
@@ -263,7 +300,7 @@ mod tests {
             channels,
             sample_rate: 48000,
             split_mono: false,
-            stream: None,
+            live: None,
             frames_written: Arc::new(AtomicU64::new((buf.len() / channels as usize) as u64)),
             buffer: Arc::new(RwLock::new(buf)),
             dsp: Arc::new(RwLock::new(DspChain::new(48000))),
@@ -280,7 +317,7 @@ mod tests {
                     bit_depth: bits,
                     ..SessionConfig::default()
                 },
-                start_time: Instant::now(),
+
                 stop_flag: Arc::new(AtomicBool::new(true)),
                 tracks: vec![
                     track("Desk Mic", 1, vec![0.5, -0.25]),

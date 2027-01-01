@@ -72,7 +72,10 @@ impl DspChain {
                     }) {
                         let mut node = old.swap_remove(index);
                         if node.stage != stage {
-                            if matches!(stage.kind, Equalizer | FiveBand | HighPass | LowPass) {
+                            if matches!(
+                                stage.kind,
+                                Equalizer | FiveBand | HighPass | LowPass | Bell | Hum
+                            ) {
                                 return Node::new(stage, rate);
                             }
                             node.stage = stage;
@@ -101,10 +104,42 @@ impl DspChain {
         }
         self.bind_sources();
     }
+    pub fn delays(&self) -> [usize; 2] {
+        fn lane(chain: &DspChain) -> usize {
+            chain
+                .nodes
+                .iter()
+                .filter(|n| n.stage.enabled)
+                .map(|n| match n.stage.kind {
+                    Suppress if !n.stage.speex => 480,
+                    Vst => n
+                        .stage
+                        .plugin
+                        .as_ref()
+                        .map(|p| p.latency())
+                        .unwrap_or_default(),
+                    _ => 0,
+                })
+                .sum()
+        }
+        let left = lane(self);
+        [left, self.right.as_deref().map(lane).unwrap_or(left)]
+    }
+    pub fn start_echo(&mut self) -> Result<(), String> {
+        for node in &mut self.nodes {
+            if node.stage.enabled && node.stage.kind == Echo && node.echo.is_none() {
+                node.echo = Some(Box::new(crate::podcast::EchoPath::open()?));
+            }
+        }
+        if let Some(r) = &mut self.right {
+            r.start_echo()?
+        }
+        Ok(())
+    }
     fn needs_frames(&self) -> bool {
         self.nodes
             .iter()
-            .any(|n| n.stage.enabled && n.stage.kind == Suppress)
+            .any(|n| n.stage.enabled && matches!(n.stage.kind, Suppress | Echo | VoiceGate))
     }
     /// Process interleaved stereo samples in-place.
     /// Input: [L0,R0,L1,R1,...]
@@ -179,6 +214,9 @@ struct Node {
     hold: usize,
     power: f32,
     source: Option<Arc<AtomicU32>>,
+    voice: Option<Box<crate::podcast::Voice>>,
+    echo: Option<Box<crate::podcast::EchoPath>>,
+    previous: Option<Box<[[f32; 480]; 2]>>,
     rn: Option<[Box<DenoiseState<'static>>; 2]>,
     speex: Option<[Suppressor; 2]>,
 }
@@ -210,15 +248,24 @@ impl Node {
                 add(Type::PeakingEQ(v[3]), 4000., 1.);
                 add(Type::HighShelf(v[4]), 10000., 0.7);
             }
+            Bell => add(Type::PeakingEQ(v[1]), v[0], v[2]),
+            Hum => {
+                for i in 1..=4 {
+                    add(Type::Notch, v[0] * i as f32, v[1])
+                }
+            }
             HighPass => add(Type::HighPass, v[0], Q_BUTTERWORTH_F32),
             LowPass => add(Type::LowPass, v[0], Q_BUTTERWORTH_F32),
             _ => {}
         }
-        let rn = (stage.kind == Suppress && !stage.speex)
+        let rn = ((stage.kind == Suppress && !stage.speex) || stage.kind == VoiceGate)
             .then(|| [DenoiseState::new(), DenoiseState::new()]);
         let speex = (stage.kind == Suppress && stage.speex)
             .then(|| [Suppressor::new(rate), Suppressor::new(rate)]);
         Self {
+            voice: matches!(stage.kind, Room | Level | DeEss | Breath)
+                .then(|| Box::new(crate::podcast::Voice::new(rate, stage.kind == Room))),
+            echo: None,
             env: if stage.kind == Gate { 0. } else { 1. },
             stage,
             eq,
@@ -226,6 +273,7 @@ impl Node {
             hold: 0,
             power: 0.,
             source: None,
+            previous: rn.as_ref().map(|_| Box::new([[0.; 480]; 2])),
             rn,
             speex,
         }
@@ -241,6 +289,14 @@ impl Node {
             }
         };
         match kind {
+            Room | Level | DeEss | Breath => {
+                self.voice.as_mut().unwrap().run(kind, v, rate, samples)
+            }
+            Echo => {
+                if let Some(path) = &mut self.echo {
+                    path.apply(samples, v[0], v[1] / 100.)
+                }
+            }
             Vst => {
                 if let Some(effect) = &self.stage.plugin {
                     effect.process(samples, rate);
@@ -252,11 +308,34 @@ impl Node {
                     *s *= scale;
                 }
             }
-            Equalizer | FiveBand | LowPass | HighPass => {
+            Equalizer | FiveBand | LowPass | HighPass | Bell | Hum => {
                 for pair in &mut self.eq {
                     for f in samples.chunks_exact_mut(2) {
                         f[0] = pair[0].run(f[0]);
                         f[1] = pair[1].run(f[1]);
+                    }
+                }
+            }
+            VoiceGate => {
+                let states = self.rn.as_mut().unwrap();
+                for block in samples.chunks_exact_mut(960) {
+                    let mut probability = 0f32;
+                    for c in 0..2 {
+                        let input: [f32; 480] = std::array::from_fn(|i| block[2 * i + c] * 32768.);
+                        let mut tmp = [0.; 480];
+                        probability = probability.max(states[c].process_frame(&mut tmp, &input));
+                    }
+                    if probability * 100. >= v[0] {
+                        self.hold = (v[1] * rate / 1000.) as usize;
+                    }
+                    for pair in block.chunks_exact_mut(2) {
+                        let target = if self.hold > 0 { 1. } else { linear(v[2]) };
+                        self.env = target
+                            + (self.env - target)
+                                * coeff(if target > self.env { 3. } else { v[3] });
+                        self.hold = self.hold.saturating_sub(1);
+                        pair[0] *= self.env;
+                        pair[1] *= self.env;
                     }
                 }
             }
@@ -272,17 +351,22 @@ impl Node {
                             states[c].process_frame(&mut output, &input);
                             for i in 0..480 {
                                 let x = &mut block[i * 2 + c];
-                                *x += (output[i] / 32768. - *x) * v[0] / 100.;
+                                let dry = std::mem::replace(
+                                    &mut self.previous.as_mut().unwrap()[c][i],
+                                    *x,
+                                );
+                                *x = dry + (output[i] / 32768. - dry) * v[0] / 100.;
                             }
                         }
                         if let Some(states) = &mut self.speex {
+                            let scale = 32767. / block.iter().map(|x| x.abs()).fold(1., f32::max);
                             let mut data = [0i16; 480];
                             for i in 0..480 {
-                                data[i] = (block[i * 2 + c] * 32768.) as i16;
+                                data[i] = (block[i * 2 + c] * scale) as i16;
                             }
                             states[c].run(&mut data, v[1].round() as i32);
                             for i in 0..480 {
-                                block[i * 2 + c] = data[i] as f32 / 32768.;
+                                block[i * 2 + c] = data[i] as f32 / scale;
                             }
                         }
                     }

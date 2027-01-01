@@ -1,4 +1,7 @@
+mod live;
+mod rf64;
 pub mod split;
+pub mod studio;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -18,6 +21,9 @@ use crate::dsp::DspChain;
 
 #[derive(Clone)]
 pub struct DeviceInfo {
+    history: Arc<parking_lot::Mutex<std::collections::VecDeque<f32>>>,
+    endpoint: Option<cpal::DeviceId>,
+    pub clip: Arc<AtomicU32>,
     pub name: String,
     pub is_default: bool,
     pub channels: u16,
@@ -77,6 +83,13 @@ impl DeviceInfo {
         }
     }
     fn detect(&self, samples: &[f32]) {
+        if samples.iter().any(|x| x.abs() >= 0.999) {
+            self.clip.store(100, Ordering::Relaxed);
+        } else {
+            let _ = self
+                .clip
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_sub(1));
+        }
         self.detector.store(
             samples
                 .iter()
@@ -93,13 +106,13 @@ impl DeviceInfo {
     }
     fn configure_preview(&self, state: &DeviceState, devices: &[DeviceInfo]) {
         let mut preview = self.preview.write();
-        let chain = preview.get_or_insert_with(|| DspChain::new(self.sample_rate));
+        let chain = preview.get_or_insert_with(|| DspChain::new(48000));
         chain.set_sources(Self::sources(devices));
         configure_chain(
             chain,
             state,
             std::slice::from_ref(state),
-            self.sample_rate,
+            48000,
             self.channels >= 2 && state.filters.split_mono,
         );
     }
@@ -117,7 +130,7 @@ impl DeviceInfo {
 
 pub struct RecordingSession {
     pub config: SessionConfig,
-    pub start_time: Instant,
+
     pub tracks: Vec<TrackHandle>,
 
     pub stop_flag: Arc<AtomicBool>,
@@ -130,7 +143,7 @@ pub struct TrackHandle {
     pub channels: u16,
     pub buffer: Arc<RwLock<Vec<f32>>>,
     pub dsp: Arc<RwLock<DspChain>>,
-    pub stream: Option<Stream>,
+    pub live: Option<live::Live>,
     pub frames_written: Arc<AtomicU64>,
 }
 
@@ -185,7 +198,10 @@ impl AudioEngine {
     ) {
         let mut last_enum = Instant::now();
         loop {
-            if stop_rx.try_recv().is_ok() {
+            if !matches!(
+                stop_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ) {
                 break;
             }
             if last_enum.elapsed() > Duration::from_secs(2) {
@@ -202,7 +218,7 @@ impl AudioEngine {
         config: &Arc<RwLock<AppConfig>>,
     ) {
         let default_device = host.default_input_device();
-        let default_name = default_device.as_ref().map(|d| d.to_string());
+        let default_id = default_device.and_then(|d| d.id().ok());
 
         // Preserve existing atomics so audio callbacks keep writing to them
         let existing: HashMap<_, _> = devices
@@ -212,15 +228,30 @@ impl AudioEngine {
             .collect();
         let mut new_devices = Vec::new();
         if let Ok(input_devices) = host.input_devices() {
-            for device in input_devices {
-                let name = device.to_string();
+            let list: Vec<_> = input_devices.map(|d| (d.to_string(), d)).collect();
+            let saved = config.read().devices.clone();
+            for (base, device) in &list {
+                let endpoint = device.id().ok();
+                let mut name = base.clone();
+                if let Some(id) = &endpoint {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    id.to_string().hash(&mut h);
+                    let tagged = format!("{} [{:08x}]", base, h.finish() as u32);
+                    if list.iter().filter(|(n, _)| n == base).count() > 1
+                        || saved.iter().any(|d| d.name == tagged)
+                        || existing.contains_key(&tagged)
+                    {
+                        name = tagged;
+                    }
+                }
                 let cfg = device.default_input_config().ok();
                 let (channels, sample_rate) = cfg
                     .as_ref()
                     .map(|c| (c.channels(), c.sample_rate()))
                     .unwrap_or((2, 48000));
 
-                let is_default = default_name.as_deref() == Some(name.as_str());
+                let is_default = endpoint.is_some() && endpoint == default_id;
 
                 // Reuse existing atomics if device was already present
                 let (peak_db, rms_db, is_capturing) = existing
@@ -235,6 +266,15 @@ impl AudioEngine {
                     });
 
                 new_devices.push(DeviceInfo {
+                    endpoint,
+                    history: existing
+                        .get(&name)
+                        .map(|d| d.history.clone())
+                        .unwrap_or_default(),
+                    clip: existing
+                        .get(&name)
+                        .map(|d| d.clip.clone())
+                        .unwrap_or_default(),
                     detector: existing
                         .get(&name)
                         .map(|d| d.detector.clone())
@@ -270,16 +310,29 @@ impl AudioEngine {
     }
 
     /// Force re-enumeration of devices
+    pub fn outputs(&self) -> Vec<(String, String)> {
+        self.host
+            .output_devices()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| Some((d.id().ok()?.to_string(), d.to_string())))
+            .collect()
+    }
     pub fn enumerate_devices_public(&self) {
         let host = Host::default();
         Self::enumerate_devices(&host, &self.devices, &self.config);
     }
 
     fn find_device(&self, name: &str) -> Result<Device, String> {
+        let id = self
+            .devices
+            .read()
+            .iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.endpoint.clone())
+            .ok_or("Input endpoint unavailable")?;
         self.host
-            .input_devices()
-            .map_err(|e| e.to_string())?
-            .find(|d| d.to_string() == name)
+            .device_by_id(&id)
             .ok_or_else(|| format!("Device '{}' not found", name))
     }
 
@@ -331,12 +384,27 @@ impl AudioEngine {
             meter.configure_preview(state, &self.devices.read());
         }
         let channels = config.channels() as usize;
+        let mut convert = live::Src::new(config.sample_rate(), 48000);
+        let mut converted = Vec::new();
         let mut scratch = Vec::new();
+        let settings = self.config.clone();
         let mut monitor = move |data: &[f32]| {
             scratch.clear();
             for frame in data.chunks_exact(channels) {
                 scratch.push(frame[0]);
                 scratch.push(*frame.get(1).unwrap_or(&frame[0]));
+            }
+            convert.process(&scratch, 1., &mut converted);
+            std::mem::swap(&mut scratch, &mut converted);
+            if let Some(cfg) = settings.try_read() {
+                let mut h = meter.history.lock();
+                if cfg.session.pre_roll {
+                    h.extend(scratch.iter().copied());
+                    let n = h.len().saturating_sub(192000);
+                    h.drain(..n);
+                } else {
+                    h.clear()
+                }
             }
             meter.detect(&scratch);
             if let Some(processor) = meter.preview.write().as_mut() {
@@ -436,6 +504,9 @@ impl AudioEngine {
             .cloned()
             .collect();
 
+        if config.monitor_out.is_some() && config.monitor_out == config.send_out {
+            return Err("Choose separate outputs for headphones and mix-minus.".into());
+        }
         if enabled_devices.is_empty() {
             return Err("No devices enabled for recording".into());
         }
@@ -446,9 +517,53 @@ impl AudioEngine {
             self.stop_monitor(&dev_state.name);
         }
 
+        std::fs::create_dir_all(&config.output_dir).map_err(|e| e.to_string())?;
+        let dir = tempfile::Builder::new()
+            .prefix("Session-")
+            .tempdir_in(&config.output_dir)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir.path().join("inputs.json"),
+            serde_json::to_vec_pretty(&enabled_devices).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let pre = if config.pre_roll {
+            connected
+                .iter()
+                .filter(|d| enabled_devices.iter().any(|v| v.name == d.name))
+                .map(|d| d.history.lock().len())
+                .min()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut timeline = live::Clock::new(dir.keep());
+        timeline.offset = Duration::from_secs_f64(pre as f64 / 96000.);
+        let clock = Arc::new(timeline);
+        if config.send_out.is_some()
+            && !enabled_devices
+                .iter()
+                .any(|d| Some(&d.name) == config.exclude.as_ref())
+        {
+            return Err("Select the guest input to exclude from mix-minus".into());
+        }
+        std::fs::write(
+            clock.dir.join("session.json"),
+            serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
         let mut tracks = Vec::new();
         let stop_flag = Arc::new(AtomicBool::new(false));
 
+        struct Startup(Option<Arc<AtomicBool>>);
+        impl Drop for Startup {
+            fn drop(&mut self) {
+                if let Some(stop) = &self.0 {
+                    stop.store(true, Ordering::Release)
+                }
+            }
+        }
+        let mut startup = Startup(Some(stop_flag.clone()));
         for dev_state in &enabled_devices {
             let device = self.find_device(&dev_state.name)?;
             let input_config = device.default_input_config().map_err(|e| e.to_string())?;
@@ -464,114 +579,49 @@ impl AudioEngine {
                 2
             };
 
-            let stream_config: StreamConfig = input_config.clone().into();
             let meter = connected
                 .iter()
                 .find(|d| d.name == dev_state.name)
                 .unwrap()
                 .clone();
             let buffer = Arc::new(RwLock::new(Vec::new()));
-            let dsp = Arc::new(RwLock::new(DspChain::new(sample_rate)));
+            let dsp = Arc::new(RwLock::new(DspChain::new(48000)));
             let frames_written = Arc::new(AtomicU64::new(0));
 
             {
                 let mut d = dsp.write();
                 d.set_sources(DeviceInfo::sources(&connected));
-                configure_chain(&mut d, dev_state, &enabled_devices, sample_rate, split_mono);
+                configure_chain(&mut d, dev_state, &enabled_devices, 48000, split_mono);
             }
 
-            let buf_clone = buffer.clone();
-            let dsp_clone = dsp.clone();
-            let frames_clone = frames_written.clone();
-            let stop_clone = stop_flag.clone();
-            let sample_format = input_config.sample_format();
-            let dev_name = dev_state.name.clone();
-
-            let err_fn =
-                move |err| log::error!("Recording stream error on '{}': {}", dev_name, err);
-
-            let mut stereo = Vec::new();
-            let mut phase = 0u64;
-            let mut prev = None;
-            let mut capture = move |data: &[f32]| {
-                if stop_clone.load(Ordering::Relaxed) {
-                    return;
-                }
-                stereo.clear();
-                for frame in data.chunks_exact(input_config.channels() as usize) {
-                    let current = [frame[0], frame.get(1).copied().unwrap_or(frame[0])];
-                    let last = prev.replace(current).unwrap_or(current);
-                    phase += sample_rate as u64;
-                    while phase >= input_config.sample_rate() as u64 {
-                        phase -= input_config.sample_rate() as u64;
-                        let frac = phase as f32 / sample_rate as f32;
-                        for i in 0..2 {
-                            stereo.push(current[i] + (last[i] - current[i]) * frac);
-                        }
-                    }
-                }
-                meter.detect(&stereo);
-                dsp_clone.write().process_capture(&mut stereo);
-                if stereo.is_empty() {
-                    return;
-                }
-                meter.measure(&stereo);
-                let mut buf = buf_clone.write();
-                if channels == 1 {
-                    buf.extend(stereo.chunks_exact(2).map(|p| (p[0] + p[1]) * 0.5));
-                } else {
-                    buf.extend_from_slice(&stereo);
-                }
-                frames_clone.fetch_add((stereo.len() / 2) as u64, Ordering::Relaxed);
-            };
-            let stream = match sample_format {
-                SampleFormat::F32 => device.build_input_stream(
-                    stream_config,
-                    move |data: &[f32], _| capture(data),
-                    err_fn,
-                    None,
-                ),
-                SampleFormat::I16 => device.build_input_stream(
-                    stream_config,
-                    move |data: &[i16], _| {
-                        capture(&data.iter().map(|&x| x as f32 / 32768.).collect::<Vec<_>>())
-                    },
-                    err_fn,
-                    None,
-                ),
-                SampleFormat::U16 => device.build_input_stream(
-                    stream_config,
-                    move |data: &[u16], _| {
-                        capture(
-                            &data
-                                .iter()
-                                .map(|&x| x as f32 / 32768. - 1.)
-                                .collect::<Vec<_>>(),
-                        )
-                    },
-                    err_fn,
-                    None,
-                ),
-                _ => return Err("Unsupported sample format for recording".into()),
-            }
-            .map_err(|e| e.to_string())?;
-            stream.play().map_err(|e| e.to_string())?;
-
-            tracks.push(TrackHandle {
+            dsp.write().start_echo()?;
+            let mut track = TrackHandle {
                 split_mono,
                 device_name: dev_state.name.clone(),
                 sample_rate,
                 channels,
                 buffer,
                 dsp,
-                stream: Some(stream),
+                live: None,
                 frames_written,
-            });
+            };
+            track.live = Some(live::start(
+                device,
+                input_config,
+                meter,
+                &track,
+                clock.clone(),
+                stop_flag.clone(),
+                tracks.len() + 1,
+                &config,
+                pre,
+            )?);
+            tracks.push(track);
         }
-
+        startup.0 = None;
         let session = RecordingSession {
             config,
-            start_time: Instant::now(),
+
             tracks,
 
             stop_flag,
@@ -586,31 +636,80 @@ impl AudioEngine {
         let mut session = rec_guard.take().ok_or("Not recording")?;
         drop(rec_guard);
         session.stop_flag.store(true, Ordering::Relaxed);
+        let mut errors = Vec::new();
+        let clock = session.tracks[0].live.as_ref().unwrap().clock.clone();
         for track in &mut session.tracks {
-            drop(track.stream.take());
-            if let Some(device) = self
+            let worker = track.live.as_mut().unwrap().worker.take().unwrap();
+            if let Err(e) = worker
+                .join()
+                .unwrap_or_else(|_| Err("Audio worker terminated".into()))
+            {
+                errors.push(e)
+            }
+            if let Some(d) = self
                 .devices
                 .read()
                 .iter()
                 .find(|d| d.name == track.device_name)
             {
-                device.detect(&[]);
-            }
-            let tail = track.dsp.write().finish_capture();
-            track
-                .frames_written
-                .fetch_add((tail.len() / 2) as u64, Ordering::Relaxed);
-            if track.channels == 1 {
-                track
-                    .buffer
-                    .write()
-                    .extend(tail.chunks_exact(2).map(|p| (p[0] + p[1]) * 0.5));
-            } else {
-                track.buffer.write().extend(tail);
+                d.detect(&[]);
             }
         }
         self.resume_monitors();
-        self.write_output(&session)
+        if !errors.is_empty() {
+            return Err(format!(
+                "Recovery WAVs in {}. {}",
+                clock.dir.display(),
+                errors.join(", ")
+            ));
+        }
+        if session
+            .tracks
+            .iter()
+            .any(|t| t.frames_written.load(Ordering::Relaxed) == 0)
+        {
+            return Err(format!(
+                "An input received no frames. Recovery WAVs in {}",
+                clock.dir.display()
+            ));
+        }
+        let result = self
+            .write_output(&session)
+            .map_err(|e| format!("Recovery WAVs in {}. {e}", clock.dir.display()))?;
+        let report = serde_json::json!({"output":result,"device_discontinuities":clock.xruns.load(Ordering::Relaxed),"capture_gaps":clock.drops.load(Ordering::Relaxed),"status":clock.status.lock().clone(),"inputs":session.tracks.iter().map(|t|serde_json::json!({"name":t.device_name,"frames":t.frames_written.load(Ordering::Relaxed),"channels":t.channels,"sample_rate":t.sample_rate})).collect::<Vec<_>>()});
+        std::fs::write(clock.dir.join("report.json"), report.to_string())
+            .map_err(|e| format!("Saved {} but could not write report: {e}", result.display()))?;
+        if clock.drops.load(Ordering::Relaxed) > 0 || !clock.status.lock().is_empty() {
+            return Err(format!(
+                "Saved {} with capture warnings. Check {}",
+                result.display(),
+                clock.dir.display()
+            ));
+        }
+        for track in &session.tracks {
+            let path = &track.live.as_ref().unwrap().path;
+            let segments = track
+                .frames_written
+                .load(Ordering::Relaxed)
+                .div_ceil(1800 * track.sample_rate as u64);
+            for n in 0..segments {
+                let _ = std::fs::remove_file(live::part_path(path, n as u32));
+            }
+        }
+        Ok(result)
+    }
+    pub fn clock(&self) -> Option<Arc<live::Clock>> {
+        Some(
+            self.recording
+                .read()
+                .as_ref()?
+                .tracks
+                .first()?
+                .live
+                .as_ref()?
+                .clock
+                .clone(),
+        )
     }
 
     fn write_output(&self, session: &RecordingSession) -> Result<std::path::PathBuf, String> {
@@ -633,14 +732,22 @@ impl AudioEngine {
         session: &RecordingSession,
         file_name: &str,
     ) -> Result<Vec<std::path::PathBuf>, String> {
-        let paths = Self::wav_paths(session, file_name)?;
+        let mut paths = Self::wav_paths(session, file_name)?;
+        if session.config.auto_mix {
+            paths.push(live::mix(session, file_name)?);
+        }
         if matches!(session.config.format, OutputFormat::Wav) {
             return Ok(paths);
         }
-        let encoder=Encoder::unpack().map_err(|e|format!("WAV retained in {}. Encoder setup failed: {e}",session.config.output_dir.display()))?;
+        let encoder = Encoder::unpack().map_err(|e| {
+            format!(
+                "WAV retained in {}. Encoder setup failed: {e}",
+                session.config.output_dir.display()
+            )
+        })?;
         let mut converted = Vec::new();
         for path in &paths {
-            converted.push(encode(&encoder,path, &session.config).map_err(|e| {
+            converted.push(encode(&encoder, path, &session.config).map_err(|e| {
                 format!(
                     "WAV retained in {}. {e}",
                     session.config.output_dir.display()
@@ -688,7 +795,7 @@ impl AudioEngine {
                 .take(64)
                 .map(|c| if c.is_alphanumeric() { c } else { '_' })
                 .collect();
-            let buf = track.buffer.read();
+
             let outputs: &[(&str, usize)] = if track.split_mono {
                 &[("_L", 0), ("_R", 1)]
             } else {
@@ -704,9 +811,10 @@ impl AudioEngine {
                     bits_per_sample: config.bit_depth as u16,
                     sample_format: hound::SampleFormat::Int,
                 };
-                let mut writer = create_wav(&path, spec)?;
+                let mut writer = rf64::Output::new(&path,spec,track.frames_written.load(Ordering::Relaxed),&serde_json::to_vec(&[serde_json::json!({"name":format!("{}{suffix}",track.device_name),"channels":spec.channels,"frames":track.frames_written.load(Ordering::Relaxed)})]).map_err(|e|e.to_string())?)?;
                 let stride = if track.split_mono { 2 } else { 1 };
-                for &sample in buf.iter().skip(offset).step_by(stride) {
+                for value in track.reader()?.skip(offset).step_by(stride) {
+                    let sample = value?;
                     writer
                         .write_sample(Self::float_to_int(sample, config.bit_depth))
                         .map_err(|e| e.to_string())?;
@@ -725,40 +833,42 @@ impl AudioEngine {
                 sample_format: hound::SampleFormat::Int,
             };
 
-            let mut writer = create_wav(&path, spec)?;
-
             let max_frames = joined
                 .iter()
                 .map(|t| t.frames_written.load(Ordering::Relaxed))
                 .max()
                 .unwrap_or(0) as usize;
 
-            let buffers: Vec<_> = joined
+            let mut writer = rf64::Output::new(
+                &path,
+                spec,
+                max_frames as u64,
+                &split::layout(&joined).map_err(|e| e.to_string())?,
+            )?;
+            let mut buffers = joined
                 .iter()
-                .map(|track| (track.channels as usize, track.buffer.read()))
-                .collect();
-            for frame_idx in 0..max_frames {
-                for &(ch, ref buf) in &buffers {
-                    let offset = frame_idx * ch;
-                    for c in 0..ch {
-                        if offset + c < buf.len() {
-                            let sample = buf[offset + c];
-                            let int_sample = Self::float_to_int(sample, config.bit_depth);
-                            writer.write_sample(int_sample).map_err(|e| e.to_string())?;
-                        } else {
-                            writer.write_sample(0).map_err(|e| e.to_string())?;
-                        }
+                .map(|track| track.reader())
+                .collect::<Result<Vec<_>, _>>()?;
+            for _ in 0..max_frames {
+                for (track, reader) in joined.iter().zip(buffers.iter_mut()) {
+                    for _ in 0..track.channels {
+                        let sample = reader.next().transpose()?.unwrap_or(0.);
+                        writer
+                            .write_sample(Self::float_to_int(sample, config.bit_depth))
+                            .map_err(|e| e.to_string())?;
                     }
                 }
             }
 
             writer.finalize().map_err(|e| e.to_string())?;
-            split::append_layout(&path, &joined).map_err(|e| {
-                format!(
-                    "Audio saved to {} but microphone names could not be embedded: {e}",
-                    path.display()
-                )
-            })?;
+            if !rf64::large(spec, max_frames as u64) {
+                split::append_layout(&path, &joined).map_err(|e| {
+                    format!(
+                        "Audio saved to {} but microphone names could not be embedded: {e}",
+                        path.display()
+                    )
+                })?;
+            }
             paths.push(path);
         }
         Ok(paths)
@@ -806,7 +916,7 @@ impl AudioEngine {
                         &mut track.dsp.write(),
                         dev,
                         &active,
-                        track.sample_rate,
+                        48000,
                         track.split_mono,
                     );
                 }
@@ -976,28 +1086,70 @@ mod tests {
     }
 
     #[test]
-    #[ignore="requires FFmpeg"]
-    fn recording_formats(){
-        let dir=std::env::temp_dir().join(format!("tv-formats-{}",std::process::id()));
+    #[ignore = "requires FFmpeg"]
+    fn recording_formats() {
+        let dir = std::env::temp_dir().join(format!("tv-formats-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        for (i,format) in [OutputFormat::Wav,OutputFormat::Flac,OutputFormat::Mp3,OutputFormat::Opus].into_iter().enumerate(){
-            for channels in [1,2]{
-                let rate=if channels==1 && !matches!(format,OutputFormat::Opus){44100}else{48000};
-                let samples:Vec<f32>=(0..rate*channels as u32).map(|j|(j as f32*0.05).sin()*0.3).collect();
-                let session=RecordingSession{
-                    config:SessionConfig{output_dir:dir.clone(),sample_rate:rate,bit_depth:if channels==1{16}else{24},format:format.clone(),..Default::default()},
-                    start_time:Instant::now(),stop_flag:Arc::new(AtomicBool::new(true)),
-                    tracks:vec![TrackHandle{split_mono:false,device_name:"Mic".into(),channels,sample_rate:rate,
-                    buffer:Arc::new(RwLock::new(samples)),frames_written:Arc::new(AtomicU64::new(rate as u64)),stream:None,dsp:Arc::new(RwLock::new(DspChain::new(rate)))}]
+        for (i, format) in [
+            OutputFormat::Wav,
+            OutputFormat::Flac,
+            OutputFormat::Mp3,
+            OutputFormat::Opus,
+            OutputFormat::Aac,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for channels in [1, 2] {
+                let rate = if channels == 1 && !matches!(format, OutputFormat::Opus) {
+                    44100
+                } else {
+                    48000
                 };
-                let files=AudioEngine::write_files(&session,&format!("take-{i}-{channels}")).unwrap();
-                let check=Encoder::unpack().unwrap();let probe=std::process::Command::new(check.path()).args(["-hide_banner","-i"]).arg(&files[0]).args(["-f","null","-"]).output().unwrap();
-                let log=String::from_utf8_lossy(&probe.stderr);
-                let line=log.lines().find(|l|l.contains("Audio:")).unwrap();
+                let samples: Vec<f32> = (0..rate * channels as u32)
+                    .map(|j| (j as f32 * 0.05).sin() * 0.3)
+                    .collect();
+                let session = RecordingSession {
+                    config: SessionConfig {
+                        output_dir: dir.clone(),
+                        sample_rate: rate,
+                        bit_depth: if channels == 1 { 16 } else { 24 },
+                        format: format.clone(),
+                        ..Default::default()
+                    },
+                    stop_flag: Arc::new(AtomicBool::new(true)),
+                    tracks: vec![TrackHandle {
+                        split_mono: false,
+                        device_name: "Mic".into(),
+                        channels,
+                        sample_rate: rate,
+                        buffer: Arc::new(RwLock::new(samples)),
+                        frames_written: Arc::new(AtomicU64::new(rate as u64)),
+                        live: None,
+                        dsp: Arc::new(RwLock::new(DspChain::new(rate))),
+                    }],
+                };
+                let files =
+                    AudioEngine::write_files(&session, &format!("take-{i}-{channels}")).unwrap();
+                let check = Encoder::unpack().unwrap();
+                let probe = std::process::Command::new(check.path())
+                    .args(["-hide_banner", "-i"])
+                    .arg(&files[0])
+                    .args(["-f", "null", "-"])
+                    .output()
+                    .unwrap();
+                let log = String::from_utf8_lossy(&probe.stderr);
+                let line = log.lines().find(|l| l.contains("Audio:")).unwrap();
                 println!("{line}");
-                assert!(probe.status.success() && line.contains(&format!("{rate} Hz")) && line.contains(if channels==1{"mono"}else{"stereo"}));
-                assert!(line.contains(["pcm_s","flac","mp3","opus"][i]));
-                if i>0{assert!(!files[0].with_extension("wav").exists());}
+                assert!(
+                    probe.status.success()
+                        && line.contains(&format!("{rate} Hz"))
+                        && line.contains(if channels == 1 { "mono" } else { "stereo" })
+                );
+                assert!(line.contains(["pcm_s", "flac", "mp3", "opus", "aac"][i]));
+                if i > 0 {
+                    assert!(!files[0].with_extension("wav").exists());
+                }
                 std::fs::remove_file(&files[0]).unwrap();
             }
         }
@@ -1013,7 +1165,7 @@ mod tests {
                 bit_depth: 16,
                 ..SessionConfig::default()
             },
-            start_time: Instant::now(),
+
             stop_flag: Arc::new(AtomicBool::new(true)),
             tracks: vec![TrackHandle {
                 split_mono: true,
@@ -1022,7 +1174,7 @@ mod tests {
                 sample_rate: 48000,
                 buffer: Arc::new(RwLock::new(vec![1., -1., 0.5, -0.25])),
                 frames_written: Arc::new(AtomicU64::new(2)),
-                stream: None,
+                live: None,
                 dsp: Arc::new(RwLock::new(DspChain::new(48000))),
             }],
         };
@@ -1062,7 +1214,7 @@ mod tests {
             sample_rate: 48000,
             frames_written: Arc::new(AtomicU64::new(samples.len() as u64)),
             buffer: Arc::new(RwLock::new(samples)),
-            stream: None,
+            live: None,
             dsp: Arc::new(RwLock::new(DspChain::new(48000))),
         };
         let session = RecordingSession {
@@ -1071,7 +1223,7 @@ mod tests {
                 bit_depth: 16,
                 ..SessionConfig::default()
             },
-            start_time: Instant::now(),
+
             stop_flag: Arc::new(AtomicBool::new(true)),
             tracks: vec![track(vec![1., 0.5]), track(vec![-1.])],
         };
@@ -1100,6 +1252,9 @@ mod ffmpeg_tests;
 impl DeviceInfo {
     pub fn test_input(state: DeviceState) -> Self {
         Self {
+            endpoint: None,
+            history: Default::default(),
+            clip: Default::default(),
             name: state.name.clone(),
             is_default: true,
             channels: 2,
@@ -1119,19 +1274,33 @@ impl DeviceInfo {
 struct Encoder(tempfile::TempDir);
 
 impl Encoder {
-    fn unpack() -> Result<Self,String>{
-        let dir=tempfile::Builder::new().prefix("TurtleVoice-").tempdir().map_err(|e|e.to_string())?;
-        std::fs::write(dir.path().join("ffmpeg.exe"),include_bytes!(env!("TV_EMBEDDED_ENCODER"))).map_err(|e|e.to_string())?;
+    fn unpack() -> Result<Self, String> {
+        let dir = tempfile::Builder::new()
+            .prefix("TurtleVoice-")
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir.path().join("ffmpeg.exe"),
+            include_bytes!(env!("TV_EMBEDDED_ENCODER")),
+        )
+        .map_err(|e| e.to_string())?;
         Ok(Self(dir))
     }
-    fn path(&self)->std::path::PathBuf{self.0.path().join("ffmpeg.exe")}
+    fn path(&self) -> std::path::PathBuf {
+        self.0.path().join("ffmpeg.exe")
+    }
 }
 
-fn encode(encoder:&Encoder,input:&std::path::Path,cfg:&SessionConfig)->Result<std::path::PathBuf,String>{
+fn encode(
+    encoder: &Encoder,
+    input: &std::path::Path,
+    cfg: &SessionConfig,
+) -> Result<std::path::PathBuf, String> {
     use std::os::windows::process::CommandExt;
     let (ext, codec) = match cfg.format {
         OutputFormat::Flac => ("flac", "flac"),
         OutputFormat::Mp3 => ("mp3", "libmp3lame"),
+        OutputFormat::Aac => ("m4a", "aac"),
         OutputFormat::Opus => ("opus", "libopus"),
         OutputFormat::Wav => return Ok(input.to_owned()),
     };
@@ -1153,5 +1322,239 @@ fn encode(encoder:&Encoder,input:&std::path::Path,cfg:&SessionConfig)->Result<st
             .take(240)
             .collect());
     }
+    let check = std::process::Command::new(encoder.path())
+        .creation_flags(0x08000000)
+        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(&path)
+        .args(["-map", "0:a:0", "-f", "null", "-"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !check.status.success() {
+        return Err(format!(
+            "Encoded audio failed decode check: {}",
+            String::from_utf8_lossy(&check.stderr)
+        ));
+    }
     Ok(path)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Windows hardware integration using synthetic samples only"]
+fn hardware_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = AudioEngine::new(AppConfig::default());
+    engine.enumerate_devices_public();
+    let devices = engine.devices.read().clone();
+    println!(
+        "{} capture endpoints, {} outputs",
+        devices.len(),
+        engine.outputs().len()
+    );
+    assert!(!devices.is_empty());
+    let mut count = 0;
+    for d in devices.iter().take(2) {
+        let mut f = Filters::default();
+        f.stack = Some(vec![
+            crate::rack::Stage::new(3, crate::rack::Kind::Echo),
+            crate::rack::Stage::new(1, crate::rack::Kind::Room),
+            crate::rack::Stage::new(2, crate::rack::Kind::Suppress),
+        ]);
+        engine.update_device_filters(&d.name, None, f);
+        engine.toggle_device(&d.name, true);
+        count += 1;
+    }
+    {
+        let mut cfg = engine.config.write();
+        cfg.session.output_dir = dir.path().to_owned();
+        cfg.session.auto_mix = true;
+        cfg.session.monitor_out = engine.outputs().first().map(|x| x.0.clone());
+        cfg.session.send_out = engine.outputs().get(1).map(|x| x.0.clone());
+        cfg.session.exclude = Some(devices[0].name.clone());
+        cfg.session.keep_dry = true;
+        cfg.session.sample_rate = 44100;
+    }
+    engine.start_recording().unwrap();
+    thread::sleep(Duration::from_millis(800));
+    let clock = engine.clock().unwrap();
+    clock.toggle();
+    clock.mark().unwrap();
+    thread::sleep(Duration::from_millis(250));
+    clock.toggle();
+    thread::sleep(Duration::from_millis(900));
+    let result = engine.stop_recording();
+    engine.shutdown();
+    println!(
+        "device discontinuities {}, gaps {} / {}",
+        clock.xruns.load(Ordering::Relaxed),
+        clock.drops.load(Ordering::Relaxed),
+        clock.status.lock()
+    );
+    result.unwrap();
+    for i in 1..=count {
+        let f = clock.dir.join(format!("mic-{i}-dry.wav"));
+        let r = hound::WavReader::open(f).unwrap();
+        println!("dry frames {}", r.duration());
+        assert!((60000..115000).contains(&r.duration()));
+    }
+    let files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(files.len(), 2);
+    for path in files {
+        let plan = split::Plan::open(path).unwrap();
+        plan.export().unwrap();
+    }
+}
+
+impl AudioEngine {
+    pub fn recover(&self, folder: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let bytes = std::fs::read(folder.join("inputs.json"))
+            .map_err(|_| "Select a Session folder containing inputs.json")?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err("Input manifest too large".into());
+        }
+        let inputs: Vec<DeviceState> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if inputs.is_empty() || inputs.len() > 128 {
+            return Err("Invalid input manifest".into());
+        }
+        let mut config = self.config.read().session.clone();
+        config.file_name_pattern = "recovered_{timestamp}".into();
+        config.format = OutputFormat::Wav;
+        let mut tracks = Vec::new();
+        let clock = Arc::new(live::Clock::new(folder.into()));
+        for (index, input) in inputs.iter().enumerate() {
+            let path = folder.join(format!("mic-{}-processed.wav", index + 1));
+            if !path.is_file() {
+                continue;
+            }
+            let mut count = 0;
+            let mut spec = None;
+            for part in 0..10000 {
+                let file = live::part_path(&path, part);
+                if !file.is_file() {
+                    break;
+                }
+                let reader = hound::WavReader::open(file).map_err(|e| e.to_string())?;
+                let s = reader.spec();
+                if s.sample_format != hound::SampleFormat::Float
+                    || s.bits_per_sample != 32
+                    || !matches!(s.channels, 1 | 2)
+                    || !matches!(s.sample_rate, 44100 | 48000)
+                    || spec.is_some_and(|old| old != s)
+                {
+                    return Err("Invalid session audio".into());
+                }
+                spec = Some(s);
+                count += reader.duration() as u64;
+            }
+            if count == 0 {
+                continue;
+            }
+            let s = spec.unwrap();
+            if !tracks.is_empty() && s.sample_rate != config.sample_rate {
+                return Err("Inconsistent rates".into());
+            }
+            config.sample_rate = s.sample_rate;
+            tracks.push(TrackHandle {
+                device_name: input.name.clone(),
+                split_mono: input.filters.split_mono && s.channels == 2,
+                channels: s.channels,
+                sample_rate: s.sample_rate,
+                frames_written: Arc::new(AtomicU64::new(count)),
+                buffer: Default::default(),
+                dsp: Arc::new(RwLock::new(DspChain::new(48000))),
+                live: Some(live::Live {
+                    path,
+                    clock: clock.clone(),
+                    worker: None,
+                }),
+            });
+        }
+        if tracks.is_empty() {
+            return Err("No checkpointed processed tracks found. Successful exports remove temporary tracks.".into());
+        }
+        self.write_output(&RecordingSession {
+            config,
+            tracks,
+            stop_flag: Arc::new(AtomicBool::new(true)),
+        })
+    }
+}
+
+#[test]
+fn recover_checkpoint_to_different_location() {
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let mic = DeviceState {
+        name: "Guest".into(),
+        enabled: true,
+        filters: Filters::default(),
+        mono_channels: None,
+        track_index: 0,
+    };
+    std::fs::write(
+        source.path().join("inputs.json"),
+        serde_json::to_vec(&[mic]).unwrap(),
+    )
+    .unwrap();
+    let spec = hound::WavSpec {
+        sample_format: hound::SampleFormat::Float,
+        channels: 1,
+        sample_rate: 44100,
+        bits_per_sample: 32,
+    };
+    for part in 0..2 {
+        let mut w = create_wav(
+            &live::part_path(&source.path().join("mic-1-processed.wav"), part),
+            spec,
+        )
+        .unwrap();
+        w.write_sample(0.25f32).unwrap();
+        w.finalize().unwrap();
+    }
+    let mut config = AppConfig::default();
+    config.session.output_dir = dest.path().to_owned();
+    let engine = AudioEngine::new(config);
+    engine.shutdown();
+    let result = engine.recover(source.path()).unwrap();
+    assert_eq!(result.parent(), Some(dest.path()));
+    let reader = hound::WavReader::open(&result).unwrap();
+    assert_eq!(reader.duration(), 2);
+    assert_eq!(reader.spec().sample_rate, 44100);
+    let plan = split::Plan::open(result).unwrap();
+    assert_eq!(plan.mics[0].name, "Guest");
+}
+
+#[test]
+#[ignore = "Windows endpoint restart with synthetic input"]
+fn reconnect_with_pre_roll() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = AudioEngine::new(AppConfig::default());
+    engine.enumerate_devices_public();
+    let meter = engine.devices.read()[0].clone();
+    engine.toggle_device(&meter.name, true);
+    {
+        let mut cfg = engine.config.write();
+        cfg.session.pre_roll = true;
+        cfg.session.output_dir = dir.path().into();
+    }
+    meter.history.lock().extend(vec![0.125; 192000]);
+    engine.start_recording().unwrap();
+    let clock = engine.clock().unwrap();
+    assert_eq!(clock.offset, Duration::from_secs(2));
+    thread::sleep(Duration::from_millis(500));
+    clock.simulate_unplug.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(1400));
+    let result = engine.stop_recording();
+    engine.shutdown();
+    println!("restart result {result:?}");
+    assert!(clock.status.lock().contains("reconnected"));
+    assert!(result.unwrap_err().contains("capture warnings"));
+    let path = engine.recover(&clock.dir).unwrap();
+    let r = hound::WavReader::open(path).unwrap();
+    assert!(r.duration() > 48000 * 3);
 }

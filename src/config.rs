@@ -110,6 +110,18 @@ impl Default for Filters {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionConfig {
+    #[serde(default)]
+    pub keep_dry: bool,
+    #[serde(default)]
+    pub pre_roll: bool,
+    #[serde(default)]
+    pub auto_mix: bool,
+    #[serde(default)]
+    pub monitor_out: Option<String>,
+    #[serde(default)]
+    pub send_out: Option<String>,
+    #[serde(default)]
+    pub exclude: Option<String>,
     pub sample_rate: u32,
     #[serde(default = "default_bitrate")]
     pub bitrate: u32,
@@ -127,6 +139,7 @@ pub enum OutputFormat {
     Flac,
     Mp3,
     Opus,
+    Aac,
 }
 
 fn default_bitrate() -> u32 {
@@ -138,6 +151,12 @@ impl Default for SessionConfig {
             sample_rate: 48000,
             bitrate: default_bitrate(),
             bit_depth: 24,
+            pre_roll: false,
+            auto_mix: false,
+            monitor_out: None,
+            send_out: None,
+            exclude: None,
+            keep_dry: false,
             channels_per_track: 2,
             format: OutputFormat::Wav,
             output_dir: dirs::audio_dir()
@@ -211,6 +230,7 @@ impl OutputFormat {
             Self::Wav => "WAV",
             Self::Flac => "FLAC",
             Self::Mp3 => "MP3",
+            Self::Aac => "AAC",
             Self::Opus => "Opus",
         }
     }
@@ -218,7 +238,9 @@ impl OutputFormat {
 impl SessionConfig {
     pub fn quality_label(&self) -> String {
         match self.format {
-            OutputFormat::Mp3 | OutputFormat::Opus => format!("{} kbps", self.bitrate),
+            OutputFormat::Mp3 | OutputFormat::Opus | OutputFormat::Aac => {
+                format!("{} kbps", self.bitrate)
+            }
             _ => format!("{} bit", self.bit_depth),
         }
     }

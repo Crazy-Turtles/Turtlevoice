@@ -29,6 +29,13 @@ fn advance(view: Entity<AppState>, step: usize, w: &mut Window, cx: &mut App) {
         "Gain",
         "add",
         "Gain",
+        "DeepFilterNet",
+        "Local transcript",
+        "Label L/R speakers",
+        "Speed",
+        "-19 LUFS",
+        "Trim to range",
+        "Reset range",
     ];
     let stages = view.read(cx).get_filters("Test input").stages();
     println!(
@@ -54,7 +61,7 @@ fn advance(view: Entity<AppState>, step: usize, w: &mut Window, cx: &mut App) {
         9 | 11 | 13 => assert!(view.read(cx).picker),
         10 => assert_eq!(stages[1].kind, crate::rack::Kind::Limiter),
         12 => assert_eq!(stages.len(), 3),
-        _ => {
+        14 => {
             assert_eq!(stages.len(), 4);
             POINTS.with(|m| {
                 let map = m.borrow();
@@ -73,11 +80,38 @@ fn advance(view: Entity<AppState>, step: usize, w: &mut Window, cx: &mut App) {
             assert_eq!(stages[0].id, 1);
             view.update(cx, super::presets::check_target);
             println!("Rack interaction passed");
+            view.update(cx, |s, cx| {
+                s.project = Some(crate::audio::studio::Project {
+                    files: vec!["fixture.wav".into()],
+                    wave: vec![0.5; 120],
+                    seconds: 120.,
+                    target: -16,
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            w.on_next_frame(move |w, _| {
+                w.on_next_frame(move |w, cx| advance(view, 15, w, cx));
+                w.refresh()
+            });
+            w.refresh();
+            return;
+        }
+        15 => {}
+        16 => assert!(view.read(cx).project.as_ref().unwrap().ai),
+        17 => assert!(view.read(cx).project.as_ref().unwrap().speech),
+        18 => assert!(view.read(cx).project.as_ref().unwrap().stereo),
+        19 => assert_eq!(view.read(cx).project.as_ref().unwrap().speed, 1),
+        20 => assert_eq!(view.read(cx).project.as_ref().unwrap().target, -19),
+        21 => assert!(view.read(cx).project.as_ref().unwrap().trim),
+        _ => {
+            assert!(!view.read(cx).project.as_ref().unwrap().trim);
+            println!("Studio interaction passed");
             cx.quit();
             return;
         }
     }
-    let key = actions[step];
+    let key = actions[if step > 14 { step - 1 } else { step }];
     let position = POINTS
         .with(|m| m.borrow().get(key).copied())
         .unwrap_or_else(|| panic!("Button missing: {key}"));

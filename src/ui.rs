@@ -55,11 +55,19 @@ impl Render for AppState {
             .text_color(c(TEXT_PRIMARY))
             .flex()
             .flex_col()
-            .child(self.render_header(cx))
+            .when(self.project.is_none(), |r| r.child(self.render_header(cx)))
             .when(self.quality && self.split_plan.is_none(), |root| {
-                root.child(self.quality_panel(cx))
+                root.child(
+                    div()
+                        .id("settings-scroll")
+                        .max_h(px(f32::from(_window.viewport_size().height) * 0.58))
+                        .overflow_y_scroll()
+                        .child(self.quality_panel(cx)),
+                )
             })
-            .child(if let Some(plan) = self.split_plan.as_ref() {
+            .child(if self.project.is_some() {
+                self.studio_panel(cx).into_any_element()
+            } else if let Some(plan) = self.split_plan.as_ref() {
                 self.split_view(plan, cx).into_any_element()
             } else {
                 div()
@@ -148,7 +156,15 @@ impl AppState {
                             } else if !self.initialized {
                                 "Scanning...".to_string()
                             } else if recording {
-                                format!("● REC {}", elapsed)
+                                format!(
+                                    "{} {}",
+                                    if self.audio.clock().is_some_and(|c| c.paused()) {
+                                        "Paused"
+                                    } else {
+                                        "● REC"
+                                    },
+                                    elapsed
+                                )
                             } else {
                                 "○ Stopped".to_string()
                             }),
@@ -156,9 +172,7 @@ impl AppState {
                     .child(
                         div()
                             .id("split-wav")
-                            .when(self.recording || self.busy || !self.initialized, |s| {
-                                s.opacity(0.45)
-                            })
+                            .when(self.busy || !self.initialized, |s| s.opacity(0.45))
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded_md()
@@ -169,16 +183,26 @@ impl AppState {
                             .cursor_pointer()
                             .hover(|s| s.bg(c(BORDER)))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.choose_wav(cx);
+                                if let Some(clock) = this.audio.clock() {
+                                    if let Err(e) = clock.mark() {
+                                        this.error_message = Some(e.to_string())
+                                    } else {
+                                        this.notice = Some(format!(
+                                            "Chapter {} saved",
+                                            clock.marks.load(std::sync::atomic::Ordering::Relaxed)
+                                        ));
+                                    }
+                                } else {
+                                    this.choose_wav(cx);
+                                }
+                                cx.notify();
                             }))
-                            .child("Split WAV"),
+                            .child(if recording { "Mark" } else { "Split WAV" }),
                     )
                     .child(
                         div()
                             .id("refresh-btn")
-                            .when(self.recording || self.busy || !self.initialized, |s| {
-                                s.opacity(0.45)
-                            })
+                            .when(self.busy || !self.initialized, |s| s.opacity(0.45))
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded_md()
@@ -189,9 +213,22 @@ impl AppState {
                             .cursor_pointer()
                             .hover(|s| s.bg(c(BORDER)))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.refresh_devices(cx);
+                                if let Some(clock) = this.audio.clock() {
+                                    clock.toggle();
+                                    cx.notify()
+                                } else {
+                                    this.refresh_devices(cx);
+                                }
                             }))
-                            .child("↻ Refresh"),
+                            .child(if recording {
+                                if self.audio.clock().is_some_and(|c| c.paused()) {
+                                    "Resume"
+                                } else {
+                                    "Pause"
+                                }
+                            } else {
+                                "↻ Refresh"
+                            }),
                     )
                     .child(
                         div()
@@ -402,7 +439,9 @@ impl AppState {
                             )
                             .child(div().text_xs().text_color(c(TEXT_MUTED)).child(format!(
                                 "{}   /   {} ch   /   {} Hz",
-                                if self.recording && is_enabled {
+                                if dev.clip.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                                    "CLIP"
+                                } else if self.recording && is_enabled {
                                     "Recording"
                                 } else if is_capturing {
                                     "Live"
@@ -513,7 +552,44 @@ impl AppState {
             .text_xs()
             .text_color(c(TEXT_MUTED))
             .when(self.split_plan.is_none(), |row| {
-                row.child(
+                row.when(self.recording, |r| {
+                    r.child(
+                        div()
+                            .id("paste-note")
+                            .cursor_pointer()
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("Paste marker note")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(clock) = this.audio.clock() {
+                                    if let Some(note) =
+                                        cx.read_from_clipboard().and_then(|item| item.text())
+                                    {
+                                        match clock.note(&note) {
+                                            Ok(()) => {
+                                                this.notice = Some("Marker with note saved".into())
+                                            }
+                                            Err(e) => this.error_message = Some(e.to_string()),
+                                        }
+                                    } else {
+                                        this.notice =
+                                            Some("Copy a note to the clipboard first".into())
+                                    }
+                                }
+                                cx.notify()
+                            })),
+                    )
+                })
+                .when(!self.recording && self.project.is_none(), |r| {
+                    r.child(
+                        div()
+                            .id("studio")
+                            .cursor_pointer()
+                            .text_color(c(TEXT_PRIMARY))
+                            .child("Studio")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_studio(cx))),
+                    )
+                })
+                .child(
                     div()
                         .id("quality")
                         .flex_none()
@@ -1334,6 +1410,9 @@ impl AppState {
                         .child("Reload the DLL each session. Mono effects sum stereo inputs."),
                 );
         }
+        if stage.kind == Kind::Echo {
+            card=card.child(div().text_xs().text_color(c(TEXT_SECONDARY)).child("Uses default speaker playback during recording. Keep mic monitoring on a separate output."));
+        }
         if stage.kind == Kind::Suppress {
             card = card.child(action(
                 "method",
@@ -1573,7 +1652,7 @@ impl AppState {
                     {
                         let mut cfg = this.audio.config.write();
                         change(&mut cfg.session);
-                        if matches!(cfg.session.format, Mp3 | Opus) {
+                        if matches!(cfg.session.format, Mp3 | Opus | Aac) {
                             cfg.session.single_file = false;
                         }
                     }
@@ -1593,7 +1672,58 @@ impl AppState {
                 .gap_2()
                 .child(div().w(px(102.)).text_color(c(TEXT_SECONDARY)).child(label))
         };
-        let lossy = matches!(session.format, Mp3 | Opus);
+        let route =
+            |id: &'static str, selected: &Option<String>, choices: Vec<(String, String)>| {
+                let current = choices
+                    .iter()
+                    .position(|(key, _)| Some(key) == selected.as_ref());
+                let title = if selected.is_none() {
+                    "Off".to_string()
+                } else {
+                    current
+                        .map(|i| choices[i].1.clone())
+                        .unwrap_or("Disconnected".into())
+                };
+                let next = if selected.is_none() {
+                    choices.first()
+                } else {
+                    current.and_then(|i| choices.get(i + 1))
+                }
+                .map(|(key, _)| key.clone());
+                div()
+                    .id(id)
+                    .max_w(px(275.))
+                    .truncate()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(c(if selected.is_some() {
+                        ACCENT
+                    } else {
+                        BG_ELEVATED
+                    }))
+                    .cursor_pointer()
+                    .child(format!("{id}  ·  {title}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.recording || this.busy {
+                            return;
+                        }
+                        {
+                            let mut cfg = this.audio.config.write();
+                            let target = match id {
+                                "Headphones" => &mut cfg.session.monitor_out,
+                                "Mix-minus" => &mut cfg.session.send_out,
+                                _ => &mut cfg.session.exclude,
+                            };
+                            *target = next.clone();
+                        }
+                        if let Err(e) = this.audio.save_config() {
+                            this.error_message = Some(e)
+                        }
+                        cx.notify();
+                    }))
+            };
+        let lossy = matches!(session.format, Mp3 | Opus | Aac);
         let quality = if lossy {
             row("Bitrate")
                 .child(button("96 kbps", session.bitrate == 96, |s| s.bitrate = 96))
@@ -1624,6 +1754,7 @@ impl AppState {
             match session.format{
  Wav=>"Multitrack WAV keeps microphone names for Split WAV. Split L/R always writes separate files.",
  Flac=>"Lossless compression. Use multitrack WAV for automatic microphone name recovery.",
+ Aac=>"AAC in M4A writes separate files per input.",
  Mp3=>"MP3 writes separate files per input. Encoding runs when you stop.",
  Opus=>"Opus writes separate files at 48 kHz. Encoding runs when you stop."
  }
@@ -1639,6 +1770,10 @@ impl AppState {
             .border_b_1()
             .border_color(c(BORDER))
             .when(locked, |s| s.opacity(0.7))
+            .child(row("Presets")
+ .child(button("Archive",false,|s|{s.format=Wav;s.bit_depth=24;s.sample_rate=48000;s.single_file=true;}))
+ .child(button("Podcast",false,|s|{s.format=Mp3;s.bitrate=192;s.sample_rate=48000;s.single_file=false;}))
+ .child(button("Voice",false,|s|{s.format=Opus;s.bitrate=96;s.sample_rate=48000;s.single_file=false;})))
             .child(
                 row("Format")
                     .child(button("WAV", matches!(session.format, Wav), |s| {
@@ -1650,12 +1785,18 @@ impl AppState {
                     .child(button("MP3", matches!(session.format, Mp3), |s| {
                         s.format = Mp3
                     }))
+                    .child(button("AAC",matches!(session.format,Aac),|s|s.format=Aac))
                     .child(button("Opus", matches!(session.format, Opus), |s| {
                         s.format = Opus;
                         s.sample_rate = 48000;
                     })),
             )
             .child(quality)
+            .child(row("Safety").child(div().id("recover-session").cursor_pointer().px_3().py_1().bg(c(BG_ELEVATED)).rounded_md().child("Recover session").on_click(cx.listener(|this,_,_,cx|this.recover(cx)))).child(button("Keep dry WAVs",session.keep_dry,|s|s.keep_dry=!s.keep_dry))
+ .child(button("2 s pre-roll",session.pre_roll,|s|s.pre_roll=!s.pre_roll))
+ .child(button("Save auto mix",session.auto_mix,|s|s.auto_mix=!s.auto_mix)))
+ .child(row("Live sends").child(route("Headphones",&session.monitor_out,self.outputs.clone())).child(route("Mix-minus",&session.send_out,self.outputs.clone())).child(route("Exclude",&session.exclude,self.audio.devices.read().iter().map(|d|(d.name.clone(),d.name.clone())).collect())))
+ .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child("Click to cycle outputs. Sends are active during recording. Use headphones to prevent feedback."))
             .child(
                 row("Sample rate")
                     .when(!matches!(session.format, Opus), |r| {
@@ -1685,5 +1826,71 @@ impl AppState {
                     })),
             )
             .child(div().text_xs().text_color(c(TEXT_SECONDARY)).child(help))
+    }
+}
+
+impl AppState {
+    fn studio_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::audio::studio::{self, Action, Project};
+        let p = self.project.as_ref().unwrap();
+        let button = |name: &'static str, on: bool, change: fn(&mut Project)| {
+            div()
+                .when(cfg!(test), |d| probe(d, name.to_string()))
+                .id(name)
+                .bg(c(if on { ACCENT } else { BG_ELEVATED }))
+                .rounded_md()
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.busy {
+                        if let Some(p) = &mut this.project {
+                            change(p)
+                        }
+                        cx.notify();
+                    }
+                }))
+        };
+        let action = |name: &'static str, a: Action| {
+            div()
+                .id(name)
+                .rounded_md()
+                .bg(c(if a == Action::Export {
+                    ACCENT
+                } else {
+                    BG_ELEVATED
+                }))
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| this.studio_action(a, cx)))
+        };
+        let row = || div().flex().items_center().flex_wrap().gap_2();
+        let count = p.wave.len();
+        div().id("studio-view").flex_1().min_h_0().overflow_y_scroll().p_5().child(div().flex().flex_col().gap_4()
+ .child(row().justify_between().child(div().text_xl().font_weight(FontWeight::BOLD).child("Podcast Studio"))
+ .child(div().id("back-rec").cursor_pointer().child("Back to recorder").on_click(cx.listener(|this,_,_,cx|{if !this.busy{studio::stop();this.playback=None;this.project=None;this.notice=None;cx.notify();}}))))
+ .child(format!("{}    /    {} selected    /    {:.1} seconds",p.files[0].file_name().unwrap_or_default().to_string_lossy(),p.files.len(),p.seconds))
+ .child(div().flex().items_center().h(px(120.)).bg(c(BG_CARD)).p_3().rounded_lg().children(p.wave.iter().enumerate().map(|(i,&value)|{
+ let pos=i as f64*p.seconds/count as f64;
+ div().id(("wave",i)).flex_1().h_full().flex().items_center().cursor_pointer().hover(|s|s.bg(c(BORDER))).child(div().w_full().h(px(2.+value*85.)).bg(c(if pos<p.cursor||pos>=p.end.unwrap_or(p.seconds){BORDER}else{ACCENT})))
+ .on_click(cx.listener(move|this,_,_,cx|{if let Some(p)=&mut this.project{p.cursor=pos}cx.notify()}))
+ })))
+ .child(row().child(format!("Cursor {:.2} s",p.cursor)).child(button("-1 s",false,|p|p.cursor=(p.cursor-1.).max(0.))).child(button("+1 s",false,|p|p.cursor=(p.cursor+1.).min((p.seconds-0.05).max(0.))))
+ .when(p.files.len()==1,|r|r.child(button("Set end",false,|p|p.end=Some(p.cursor))).child(button("Trim to range",p.trim,|p|p.trim=!p.trim)).child(format!("End {:.2} s",p.end.unwrap_or(p.seconds))))
+ .child(button("Reset range",false,|p|{p.cursor=0.;p.end=None;p.trim=false})))
+ .child("Click the waveform to seek. Previews play up to 20 seconds from the cursor.")
+ .child(row().child(action("Original",Action::Raw)).child(action("Processed",Action::Clean)).child(action("Removed sound",Action::Removed)).child(button("Stop audio",false,|_|studio::stop()))
+ .child(button("Speed",false,|p|p.speed=(p.speed+1)%5)).child(format!("{}x",[1.,1.25,1.5,2.,0.75][p.speed])))
+ .child(row().child(button("Spectral cleanup",!p.ai,|p|p.ai=false)).child(button("DeepFilterNet",p.ai,|p|p.ai=true))
+ .child(button("Normalize",p.normalize,|p|p.normalize=!p.normalize)).child(button("-16 LUFS",p.target == -16,|p|p.target= -16)).child(button("-19 LUFS",p.target == -19,|p|p.target= -19)))
+ .child(row().child(button("Local transcript",p.speech,|p|p.speech=!p.speech)).child(button("Label L/R speakers",p.stereo,|p|{p.stereo=!p.stereo;p.speech=true})))
+ .child(div().text_color(c(TEXT_SECONDARY)).child("Exports a stereo mix, silence and loudness report, and optional TXT and SRT. Use L/R labels only for one speaker per channel. Source files stay unchanged."))
+ .child(row().child(action("Export selected files",Action::Export)).child(format!("{}   /   {}",self.audio.config.read().session.format.label(),self.audio.config.read().session.output_dir.display())))
+ .when(self.busy,|r|r.child(row().child(p.progress.read().clone()).child(div().id("cancel-job").cursor_pointer().child("Cancel after file").on_click(cx.listener(|this,_,_,_|{if let Some(p)=&this.project{p.cancel.store(true,std::sync::atomic::Ordering::Release)}})))))
+ )
     }
 }

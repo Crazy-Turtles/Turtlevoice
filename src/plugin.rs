@@ -44,6 +44,14 @@ pub struct Parameters {
     pub values: Vec<f32>,
 }
 impl Effect {
+    pub fn latency(&self) -> usize {
+        self.0
+            .lock()
+            .plugin
+            .get_info()
+            .initial_delay
+            .clamp(0, 480000) as usize
+    }
     pub fn snapshot(&self) -> Parameters {
         let mut fx = self.0.lock();
         let info = fx.plugin.get_info();

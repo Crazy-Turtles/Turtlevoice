@@ -35,6 +35,11 @@ impl ConfigStore {
     pub fn save(&self, config: &AppConfig) -> std::io::Result<()> {
         let json = serde_json::to_string_pretty(config)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&self.path, json)
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        tmp.write_all(json.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.path)?;
+        Ok(())
     }
 }
