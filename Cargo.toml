@@ -1,0 +1,31 @@
+[package]
+name = "turtlevoice"
+version = "0.1.0"
+edition = "2021"
+description = "GPUI-based multitrack voice recorder with realtime per-device DSP"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+
+cpal = "0.18"
+hound = "3.5"
+chrono = "0.4"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+parking_lot = "0.12"
+dirs = "5"
+
+log = "0.4"
+env_logger = "0.11"
+
+# DSP: real-time friendly filters
+biquad = "0.6"
+nnnoiseless = { version = "0.5", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

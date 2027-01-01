@@ -1,0 +1,5 @@
+/target/
+/dist/
+/screenshot*.png
+/window*.png
+*.wav
